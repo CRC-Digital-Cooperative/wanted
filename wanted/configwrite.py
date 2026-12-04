@@ -1,0 +1,125 @@
+"""Edit config.ini in place: keep comments, order, and untouched keys.
+
+Writes are atomic (temp file + rename), keep a config.ini.bak copy of the
+previous file, and leave both at mode 600. Values are never logged.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+
+LOCK = threading.Lock()
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*[=:]")
+
+
+def clean_value(v) -> str:
+    """One line, no control characters (stops anyone injecting extra keys)."""
+    s = "" if v is None else str(v)
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise ValueError("That value has a line break or control character in it. Paste it again.")
+    if len(s) > 2000:
+        raise ValueError("That value is too long.")
+    return s.strip()
+
+
+def _render(key: str, value: str) -> str:
+    return f"{key} = {value}" if value != "" else f"{key} ="
+
+
+def apply_updates(text: str, updates: dict) -> str:
+    """updates: {section: {key: value}}. Returns the new file text."""
+    lines = text.splitlines()
+    pending = {sec.lower(): {k.lower(): (k, clean_value(v)) for k, v in vals.items()} for sec, vals in updates.items()}
+    names = {sec.lower(): sec for sec in updates}
+    out = []
+    cur = None
+    skip_cont = False
+    sec_last_idx = {}  # section -> index in out of last non-blank line
+
+    def flush_section(sec):
+        """Add keys that were not found to the end of the section."""
+        if sec is None or sec not in pending or not pending[sec]:
+            return
+        idx = sec_last_idx.get(sec, len(out) - 1)
+        add = [_render(k, v) for k, v in pending[sec].values()]
+        out[idx + 1:idx + 1] = add
+        pending[sec] = {}
+
+    for line in lines:
+        m = SECTION_RE.match(line)
+        if m:
+            flush_section(cur)
+            cur = m.group(1).strip().lower()
+            skip_cont = False
+            out.append(line)
+            sec_last_idx[cur] = len(out) - 1
+            continue
+        if skip_cont:
+            # continuation lines of a value we replaced
+            if line[:1] in (" ", "\t") and line.strip():
+                continue
+            skip_cont = False
+        km = KEY_RE.match(line)
+        if cur in pending and km and km.group(1).lower() in pending[cur]:
+            k, v = pending[cur].pop(km.group(1).lower())
+            out.append(_render(km.group(1), v))
+            skip_cont = True
+            sec_last_idx[cur] = len(out) - 1
+            continue
+        out.append(line)
+        if line.strip() and cur is not None:
+            sec_last_idx[cur] = len(out) - 1
+    flush_section(cur)
+    for sec, vals in pending.items():
+        if vals:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"[{names[sec]}]")
+            out.extend(_render(k, v) for k, v in vals.values())
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def write_config(path: Path, updates: dict, template: Path = None) -> None:
+    path = Path(path)
+    with LOCK:
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+        elif template and Path(template).exists():
+            text = Path(template).read_text(encoding="utf-8")
+        else:
+            text = "# Wanted settings. Edit in the app under Settings.\n"
+        new = apply_updates(text, updates)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            bak = path.with_name(path.name + ".bak")
+            shutil.copyfile(path, bak)
+            try:
+                os.chmod(bak, 0o600)
+            except OSError:
+                pass
+        fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
+        try:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass

@@ -1,0 +1,11 @@
+config.ini
+data/
+__pycache__/
+*.pyc
+wanted.txt
+wanted.csv
+wanted.html
+*.png
+.venv/
+config.ini.bak
+.config-*.tmp
