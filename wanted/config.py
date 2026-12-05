@@ -18,6 +18,12 @@ def is_loopback(host: str) -> bool:
     return (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
 
 
+def _url_secret(url: str) -> str:
+    """The part of a feed address after the host (where private keys live)."""
+    m = re.match(r"^[a-z]+://[^/?#]+(.*)$", url or "", re.I)
+    return m.group(1) if m and len(m.group(1)) >= 6 else ""
+
+
 class Config:
     def __init__(self, path: Path):
         self.path = path
@@ -132,6 +138,15 @@ class Config:
         self.tmdb_country = (g("tmdb", "country", "US") or "US").upper()
         self.tmdb_enabled = g("tmdb", "enabled", "true").lower() in ("1", "true", "yes", "on")
 
+        # Optional RSS feed (read-only): marks missing episodes "In RSS" or "Too new".
+        # The address usually holds a private key, so it's treated like a password.
+        self.rss_feed_url = g("rss", "feed_url") or os.environ.get("RSS_FEED_URL", "")
+        self.rss_source = "config" if g("rss", "feed_url") else ("env" if self.rss_feed_url else "")
+        try:
+            self.rss_minutes = max(5, min(1440, int(g("rss", "check_minutes", "15") or "15")))
+        except ValueError:
+            self.rss_minutes = 15
+
         raw = cfg.get("ignore", "episodes", fallback="") if cfg.has_section("ignore") else ""
         self.seed_ignores = []
         for line in raw.splitlines():
@@ -180,7 +195,7 @@ class Config:
         """Every secret this config holds, for redaction checks. Never send these anywhere."""
         vals = [self.plex_token, self.qbit_password, self.jellyfin_api_key, self.tmdb_read_token,
                 self.tmdb_api_key, self.sabnzbd_api_key, os.environ.get("PLEX_TOKEN", ""),
-                os.environ.get("TMDB_TOKEN", "")]
+                os.environ.get("TMDB_TOKEN", ""), self.rss_feed_url, _url_secret(self.rss_feed_url)]
         vals += [getattr(self, f"{c}_password", "") for c in ("transmission", "deluge", "sabnzbd", "nzbget")]
         return [v for v in dict.fromkeys(vals) if v]
 
@@ -197,6 +212,7 @@ class Config:
         "sabnzbd_url", "sabnzbd_username", "sabnzbd_password", "sabnzbd_password_source",
         "sabnzbd_api_key", "sabnzbd_api_key_source",
         "nzbget_url", "nzbget_username", "nzbget_password", "nzbget_password_source",
+        "rss_feed_url", "rss_source", "rss_minutes",
         "import_ratings", "unfinished_days", "streaming_services", "streaming_cable", "streaming_region",
     )
     RESTART = ("host", "port", "family_mode")

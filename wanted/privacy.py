@@ -21,6 +21,7 @@ NEVER_SENT = [
     "TVmaze and TMDB only see show/movie IDs or titles being looked up — never your library, people, ratings or download client.",
     "Tokens, API keys and passwords stay in config.ini (or environment variables): never shown in the page, logs, exports or error messages.",
     "Download clients are only read (status, progress, finished times). Nothing is ever added, removed, paused or changed.",
+    "An RSS feed, if you add one, is only read: Wanted fetches the feed and compares names on this PC. It never downloads a torrent and sends nothing back to the site.",
 ]
 
 

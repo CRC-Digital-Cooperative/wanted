@@ -12,11 +12,12 @@ Every outbound request goes through one function that checks the destination aga
 | Your download client (qBittorrent, Transmission, Deluge, SABnzbd or NZBGet — or none) | Refresh, Test connection | Your login / API key and read-only status requests. Wanted never adds, pauses, removes or searches for anything. |
 | `api.tvmaze.com` | Refresh, schedules, Search | TVDB/IMDb ids, a date and country code, or a show name you typed. |
 | `static.tvmaze.com` | Schedule posters (can be turned off with `schedule_images = false`) | Image requests only; images are cached on disk. |
+| Your RSS feed's site (for example a tracker or indexer) | **Only if you add a feed** under Settings → RSS feed, every few minutes (15 by default) | A plain read-only request for the feed address you pasted. Nothing else: no library, titles, people or download info. Wanted only reads the list of release names and compares them on this PC. It never downloads a torrent or `.nzb`, never searches, and never sends anything back. |
 | `api.themoviedb.org`, `image.tmdb.org` | **Only if you add a TMDB key** | Your TMDB key (as a header), TMDB/IMDb/TVDB ids, Discover filters, your country code, titles you search for in My list, and the provider ids of the streaming services you ticked (to ask which titles are on them). Posters are downloaded by the app and cached; your browser never contacts TMDB. Streaming services are shown by name only — no logos are fetched. |
 
 With **No media server**, no media server is contacted at all.
 
-Not contacted: plex.tv, jellyfin.org, Netflix or any streaming service, Google, Apple or Mozilla push services, any CDN, font or script host, any tracker, indexer, RSS feed or search site. Wanted has no torrent, RSS, tracker, indexer or download-search features of any kind.
+Not contacted: plex.tv, jellyfin.org, Netflix or any streaming service, Google, Apple or Mozilla push services, any CDN, font or script host, any tracker, indexer or search site other than the one RSS feed you choose to add. Wanted has no torrent-download, tracker login or download-search features of any kind.
 
 ## In your browser
 
@@ -33,7 +34,7 @@ Not contacted: plex.tv, jellyfin.org, Netflix or any streaming service, Google, 
 
 ## Secrets
 
-- Tokens, API keys and passwords live only in `config.ini` (mode 600) or environment variables.
+- Tokens, API keys and passwords live only in `config.ini` (mode 600) or environment variables. The RSS feed address counts as a secret too, because it usually holds your private key: Settings only shows the feed's site name.
 - They are never sent to the page (Settings shows only “Saved · ends in …1234”), never written to logs, exports (`wanted.txt`, `wanted.csv`), caches or error pages. Everything the app prints is passed through a filter that blanks any configured secret.
 - Error pages are short and generic (no paths, versions or stack traces).
 

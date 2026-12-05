@@ -7,6 +7,7 @@ before each request (redirects included). Only these hosts can be contacted:
 * the configured download client (qBittorrent, Transmission, Deluge, SABnzbd, NZBGet)
 * api.themoviedb.org and image.tmdb.org (only when a TMDB key is set)
 * api.tvmaze.com and static.tvmaze.com (TVmaze's own image host)
+* the RSS feed's host, only when you add a feed (read-only)
 
 Anything else raises BlockedHost. Never log headers or bodies (they may contain secrets).
 """
@@ -75,6 +76,10 @@ def configured_hosts(cfg) -> dict:
     h = _host(url)
     if h:
         out.setdefault(h, f"Your download client ({CLIENT_LABELS.get(client, client)}; read-only status).")
+    h = _host(getattr(cfg, "rss_feed_url", ""))
+    if h:
+        out.setdefault(h, "Your RSS feed (read-only: Wanted only downloads the feed’s list of names. "
+                          "It never downloads torrents or sends anything about you or your library).")
     return out
 
 

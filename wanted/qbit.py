@@ -2,7 +2,7 @@
 
 Logs in, lists completed items, and (for season packs) reads their file
 names. Never adds, deletes, pauses,
-or searches. There is no indexer or search integration.
+or searches. There is no indexer search integration (rssfeed.py only reads a feed's names).
 """
 from __future__ import annotations
 

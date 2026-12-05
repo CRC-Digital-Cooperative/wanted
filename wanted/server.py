@@ -716,6 +716,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     res = S.test_jellyfin(cfg, url=body.get("url"), api_key=str(body.get("api_key") or "") or None)
                 elif kind == "downloads":
                     res = S.test_downloads(cfg, str(body.get("client") or ""), body)
+                elif kind == "rss":
+                    res = S.test_rss(cfg, str(body.get("feed_url") or "") or None)
                 else:
                     raise ApiError("not_found", 404)
                 self.send_json(res)
@@ -914,6 +916,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def _with_schedule(snap, cfg):
     snap = dict(snap or {})
     snap.update(autosched.schedule_fields(cfg))
+    snap["rss_on"] = bool(getattr(cfg, "rss_feed_url", ""))
     return snap
 
 
@@ -944,6 +947,8 @@ def serve(cfg, tv):
     httpd.tv = tv  # type: ignore
     cfg.running = {"host": cfg.host, "port": cfg.port, "family_mode": cfg.family_mode}
     autosched.start_scheduler(cfg, tv)
+    from . import rssfeed
+    rssfeed.start_poller(cfg)
     if getattr(cfg, "local_name", False):
         try:
             from . import localname

@@ -455,6 +455,8 @@
     .stat.naming .n { color: var(--warn); }
     .stat.added .n { color: var(--good); }
     .qtag.dling { background: #2563eb; box-shadow: 0 0 0 1px #4f86ff inset; font-variant-numeric: tabular-nums; }
+    .qtag.rss-in { background: #15803d; }
+    .qtag.rss-new { background: #4b5563; }
     .air-pill.qtag { font-weight: 800; }
     .head-btns { display: inline-flex; gap: 6px; }
     .copy-btn.ignore-all { color: var(--mute); }
@@ -2354,12 +2356,19 @@
       if (qstate === "downloading") return ` <span class="qtag dling"${tip}>DOWNLOADING ${pct(progress)}</span>`;
       return "";
     }
+    // RSS feed (optional): has the feed listed this missing episode yet?
+    function rssOn() { return !!(state.status && state.status.rss_on); }
+    function rssTag(rel) {
+      if (!rssOn()) return "";
+      return rel ? ` <span class="qtag rss-in" title="In your RSS feed: ${esc(rel)}">In RSS</span>`
+                 : ` <span class="qtag rss-new" title="Nothing in your RSS feed for this yet">Too new</span>`;
+    }
     function epRowHtml(s, e, admin, withShow) {
       const fresh = isNewEp(e);
       return `<div class="ep${fresh ? " is-new" : ""}">
             <div class="code">${esc(e.code)}</div>
             <div>${fresh ? '<span class="new-dot">New</span>' : ""}${withShow ? `<span class="show-name">${linkName(s.title, showInfo(s))}</span>` : ""}${esc(e.name || "")}${flagHtml(e.flags)}</div>
-            <div class="air">${esc(e.airdate || "")}${e.downloaded ? (namingTag(e.q_completed) || ' <span class="badge">Downloaded, not in Plex yet</span>') : qbitTag(e.qstate, e.qprogress, e.torrent, e.q_since)}</div>
+            <div class="air">${esc(e.airdate || "")}${e.downloaded ? (namingTag(e.q_completed) || ' <span class="badge">Downloaded, not in Plex yet</span>') : (qbitTag(e.qstate, e.qprogress, e.torrent, e.q_since) || rssTag(e.rss))}</div>
             <div class="ep-actions">
               <button class="copy-btn" data-copy-ep="${s.id}:${e.season}:${e.episode}" title="Copy “${esc(copyLine(s.title, e.season, e.episode))}”">Copy</button>
               ${admin ? `<button class="ghost" data-ignore="${s.id}:${e.season}:${e.episode}">Ignore</button>` : ""}
@@ -3625,6 +3634,7 @@
       else if (r.status === "stalled") pill = `<span class="air-pill qtag stalled">${stalledLabel(r.q_since)}</span>`;
       else if (st && (aired || got)) pill = `<span class="air-pill ${st[0]}">${st[1]}${r.status === "downloading" ? " " + pct(r.progress) : ""}</span>`;
       else pill = `<span class="air-pill st-airs">${r.airtime ? "Airs " + esc(fmtTime(r.airtime)) : (r.airdate === localISO(new Date()) ? "Airs today" : "Not aired yet")}</span>`;
+      if (r.status === "missing" && (aired || past)) pill += rssTag(r.rss);
       const spec = `${r.show_id}:${r.season}:${r.episode}`;
       const showCopy = st && (aired || got) && r.status !== "ignored";
       const copy = showCopy ? `<button class="copy-btn" data-copy-air="${spec}" title="Copy “${esc(copyLine(r.title, r.season, r.episode))}”">Copy</button>` : "";
@@ -4063,7 +4073,7 @@
     function secretHtml(id, sec, label, placeholder) {
       if (sec.set && !settings.replace[id]) {
         const envName = { tmdb: "TMDB_TOKEN", plex: "PLEX_TOKEN", qbittorrent: "QBIT_PASSWORD", jellyfin: "JELLYFIN_API_KEY",
-          transmission: "TRANSMISSION_PASSWORD", deluge: "DELUGE_PASSWORD", sabnzbd: "SABNZBD_PASSWORD", sabnzbd_key: "SABNZBD_API_KEY", nzbget: "NZBGET_PASSWORD" }[id] || "";
+          transmission: "TRANSMISSION_PASSWORD", deluge: "DELUGE_PASSWORD", sabnzbd: "SABNZBD_PASSWORD", sabnzbd_key: "SABNZBD_API_KEY", nzbget: "NZBGET_PASSWORD", rss: "RSS_FEED_URL" }[id] || "";
         const src = sec.source === "env" ? ` <span class="hint">(from the ${envName} environment variable)</span>` : "";
         return `<label>${label}</label>
           <div class="secret-row"><span class="saved">Saved${sec.last4 ? " · ends in …" + esc(sec.last4) : ""}</span>${src}
@@ -4148,6 +4158,7 @@
           </div>/*END-KEEP-PLEX*/
         </div>
         ${downloadsCard(d.downloads, q)}
+        ${rssCard(d.rss)}
         <div class="set-card" id="set-tmdb">
           <h3>TMDB <span class="hint">(optional — turns on the Movies tab)</span></h3>
           ${secretHtml("tmdb", t.token, "TMDB API Read Access Token or v3 API key", "Paste the token (starts with eyJ) or the 32-character key")}
@@ -4332,6 +4343,29 @@
           ${statusLine("downloads")}
         </div>`;
     }
+    function rssAgo(ts) {
+      const t = Number(ts) || 0;
+      if (!t) return "never";
+      const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60));
+      return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+    }
+    function rssCard(r) {
+      if (!r) return "";
+      const st = r.status || {};
+      const fd = r.feed || { set: false };
+      const info = fd.set ? `<p class="hint">Feed site: <code>${esc(fd.host || "")}</code> · last checked ${esc(rssAgo(st.last_ok))} · ${Number(st.items) || 0} items in the feed now · ${Number(st.remembered) || 0} names remembered · ${Number(st.matched) || 0} matched to your shows${st.error ? ` · <span style="color:var(--danger,#e11d2a)">${esc(st.error)}</span>` : ""}</p>` : "";
+      return `<div class="set-card" id="set-rss">
+          <h3>RSS feed <span class="hint">(optional — read-only)</span></h3>
+          <p class="hint">Paste the RSS address from your tracker or indexer. Wanted reads it every few minutes and remembers each release name it sees. On Need to find and This week, a missing episode then says <strong>In RSS</strong> once the feed has listed it (an episode or a season pack), or <strong>Too new</strong> while it hasn’t shown up yet.</p>
+          ${secretHtml("rss", fd, "Feed address", "https://… (it usually has your private key in it)")}
+          ${info}
+          <label for="set-rss-min">Check every … minutes</label>
+          <input id="set-rss-min" type="number" min="5" max="1440" value="${esc(String(r.minutes || 15))}" style="max-width:100px">
+          <p class="hint">Wanted only downloads the feed’s list of names. It never downloads a torrent and sends nothing back to the site. The address is kept in config.ini like a password and is never shown here again.</p>
+          <div class="set-actions"><button class="btn" data-test="rss" type="button">Test feed</button>${fd.set ? `<button class="btn" data-save="rss_check" type="button">Check now</button>` : ""}<button class="btn btn-primary" data-save="rss" type="button">Save</button></div>
+          ${statusLine("rss")}${statusLine("rss_check")}
+        </div>`;
+    }
     function syncSettingsSwitches() {
       const ms = $("#set-ms-backend");
       if (ms) { $$(".ms-fields").forEach(el => { el.hidden = el.id !== "set-" + ms.value; }); }
@@ -4462,6 +4496,7 @@
       if (sec === "import_ratings") return { import_ratings: $("#set-import-on").checked };
       if (sec === "streaming") return { services: $$("[data-svc]:checked").map(x => Number(x.dataset.svc)), cable: $("#set-svc-cable").checked, region: val("set-svc-region") };
       if (sec === "unfinished") return { unfinished_days: Number(val("set-unf-days")) || 14 };
+      if (sec === "rss") return { feed_url: secretVal("rss"), check_minutes: Number(val("set-rss-min")) || 15 };
       if (sec === "media_none") return {};
       if (sec === "qbittorrent") return { enabled: $("#set-qbit-enabled").checked, url: val("set-qbit-url"), username: val("set-qbit-user"), password: secretVal("qbittorrent") };
       if (sec === "tmdb") return { value: secretVal("tmdb"), country: val("set-tmdb-country") };
@@ -4546,11 +4581,11 @@
     }
     async function removeSecret(id, btn) {
       const label = { tmdb: "TMDB key", plex: "/*KEEP-PLEX*/Plex token/*END-KEEP-PLEX*/", qbittorrent: "qBittorrent password", jellyfin: "Jellyfin API key",
-        transmission: "Transmission password", deluge: "Deluge password", sabnzbd: "SABnzbd password", sabnzbd_key: "SABnzbd API key", nzbget: "NZBGet password" }[id] || "saved value";
+        transmission: "Transmission password", deluge: "Deluge password", sabnzbd: "SABnzbd password", sabnzbd_key: "SABnzbd API key", nzbget: "NZBGet password", rss: "RSS feed" }[id] || "saved value";
       if (!(await askConfirm({ title: `Remove the ${label}?`, message: `Remove the saved ${label} from config.ini? You’d need to paste it again to use it.`, okLabel: "Remove", danger: true }))) return;
       btn.disabled = true;
       const sec = { tmdb: "tmdb_remove", plex: "plex_token_remove", qbittorrent: "qbit_password_remove", jellyfin: "jellyfin_key_remove",
-        sabnzbd_key: "sabnzbd_key_remove" }[id] || (id + "_password_remove");
+        sabnzbd_key: "sabnzbd_key_remove", rss: "rss_remove" }[id] || (id + "_password_remove");
       try {
         const res = await api("/api/settings/save/" + sec, { body: {} });
         settings.data = res.settings || settings.data;
