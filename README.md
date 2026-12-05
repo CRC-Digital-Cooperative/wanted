@@ -269,7 +269,7 @@ A **☕ Support this app** button sits in the footer and in **Settings → About
 
 ## Feedback: ideas and problems
 
-Feedback goes through **GitHub Issues** only: https://github.com/celliotth/wanted/issues/new/choose (a free GitHub account is needed). The **💡 Ideas & problems** button sits right next to **☕ Support this app** — in the footer, **Settings → About**, the phone’s **More** menu and the ⋯ menu. It’s a plain link that opens GitHub in a new tab; Wanted never sends anything there itself.
+Feedback goes through **GitHub Issues** only: https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose (a free GitHub account is needed). The **💡 Ideas & problems** button sits right next to **☕ Support this app** — in the footer, **Settings → About**, the phone’s **More** menu and the ⋯ menu. It’s a plain link that opens GitHub in a new tab; Wanted never sends anything there itself.
 
 - **Idea / feature request** — what you’d like and why it would help.
 - **Problem / bug** — your version, media server, download client, phone or desktop, the steps, and what you expected vs what happened.

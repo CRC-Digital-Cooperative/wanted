@@ -22,7 +22,7 @@ Not contacted: plex.tv, jellyfin.org, Netflix or any streaming service, Google, 
 
 - The page only loads files from the app itself: no outside fonts, scripts, images or iframes.
 - Strict headers on every response: `Content-Security-Policy: default-src 'self'` (scripts need a per-page nonce, images only from the app, `frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`.
-- The only links to other sites are ones you click yourself: info links to TVmaze, TheTVDB and TMDB pages, the Ko-fi support link, and the **💡 Ideas & problems** link to GitHub Issues (`github.com/celliotth/wanted/issues`). They open in a new tab with no referrer. The donate and feedback links are plain links — no widget or script is loaded, and the app never contacts Ko-fi or GitHub itself.
+- The only links to other sites are ones you click yourself: info links to TVmaze, TheTVDB and TMDB pages, the Ko-fi support link, and the **💡 Ideas & problems** link to GitHub Issues (`github.com/CRC-Digital-Cooperative/wanted/issues`). They open in a new tab with no referrer. The donate and feedback links are plain links — no widget or script is loaded, and the app never contacts Ko-fi or GitHub itself.
 - **Copy app info** (Settings → About) only puts the app version, the media server type, the download client type and phone/desktop on *your* clipboard. No addresses, tokens, names, titles or counts, and nothing is sent — you decide what to paste. GitHub issues are public, so leave out tokens, IP addresses and private titles.
 
 ## Reminders and the calendar feed

@@ -18,7 +18,7 @@ APP_VERSION = "2026.12.03b"
 SUPPORT_URL = "https://ko-fi.com/celliotth"
 SUPPORT_LABEL = "☕ Support on Ko-fi"
 # Feedback goes to GitHub Issues only: a plain link (new tab, no referrer). The app never sends anything there.
-ISSUES_URL = "https://github.com/celliotth/wanted/issues/new/choose"
+ISSUES_URL = "https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose"
 ISSUES_LABEL = "💡 Ideas & problems"
 
 

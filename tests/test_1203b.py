@@ -20,7 +20,7 @@ TPL = ROOT / ".github" / "ISSUE_TEMPLATE"
 class FeedbackLinkTest(unittest.TestCase):
     def test_constants(self):
         from wanted import util
-        self.assertEqual(util.ISSUES_URL, "https://github.com/celliotth/wanted/issues/new/choose")
+        self.assertEqual(util.ISSUES_URL, "https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose")
         self.assertEqual(util.SUPPORT_URL, "https://ko-fi.com/celliotth")
         self.assertEqual(util.APP_VERSION, "2026.12.03b")
         self.assertIn('const PAGE_VERSION = "2026.12.03b"', PAGE)
@@ -157,7 +157,7 @@ class BootstrapTest(unittest.TestCase):
 
     def test_bootstrap(self):
         d = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/bootstrap", timeout=10).read())
-        self.assertEqual(d["feedback"]["url"], "https://github.com/celliotth/wanted/issues/new/choose")
+        self.assertEqual(d["feedback"]["url"], "https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose")
         self.assertEqual(d["app_info"], {"version": "2026.12.03b", "media": "No media server", "downloads": "None"})
         self.assertEqual(d["donate"]["url"], "https://ko-fi.com/celliotth")
 
