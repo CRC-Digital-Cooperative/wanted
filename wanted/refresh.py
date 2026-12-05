@@ -528,6 +528,8 @@ def recent_payload(conn, days: int = 7, today=None) -> list:
     wanted_map = _wanted_map(conn)
     hid = household_uid(conn)
     tracked = {r["show_id"] for r in conn.execute("SELECT show_id FROM picks WHERE user_id=? AND track=1", (hid,))}
+    from . import rssfeed
+    rss = rssfeed.lookup(conn)
     out = []
     for r in conn.execute(
         """SELECT u.*, s.title, s.network, s.in_plex, s.tvmaze_id, s.tvdb_id, s.tmdb_id, s.tvmaze_status FROM upcoming u JOIN shows s ON s.id = u.show_id
@@ -543,6 +545,7 @@ def recent_payload(conn, days: int = 7, today=None) -> list:
             "name": r["name"] or "", "airdate": r["airdate"], "airtime": r["airtime"] or "",
             "flags": _flags(fins.get(r["show_id"], {}), r["season"], r["episode"]),
             "status": _airing_status(conn, ignores, wanted_map, r),
+            "rss": (rssfeed.hit_for(rss, r["show_id"], r["season"], r["episode"]) or {}).get("title", ""),
             "progress": _qprogress(wanted_map, r),
             "tvmaze_status": r["tvmaze_status"] or "",
             **_qtimes(wanted_map, r),
@@ -635,6 +638,8 @@ def wanted_payload(conn) -> list:
         ORDER BY s.title COLLATE NOCASE, w.season, w.episode
     """
     fins = _finales(conn)
+    from . import rssfeed
+    rss = rssfeed.lookup(conn)
     for r in conn.execute(q):
         sid = r["sid"]
         if sid not in shows:
@@ -656,6 +661,7 @@ def wanted_payload(conn) -> list:
             "q_since": stalled_since(r["q_activity"], r["q_added"]),
             "first_seen": float(r["first_seen"] or 0),
             "flags": _flags(fins.get(sid, {}), r["season"], r["episode"]),
+            "rss": (rssfeed.hit_for(rss, sid, r["season"], r["episode"]) or {}).get("title", ""),
         })
     rows = [shows[i] for i in order]
     for s in rows:
@@ -930,6 +936,12 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
 
         with db() as conn:
             n_eps = compute_wanted(conn, cfg, tv, qbit_hits, progress)
+            try:
+                from . import rssfeed
+                if rssfeed.enabled(cfg):
+                    rssfeed.rebuild_hits(conn)    # new shows may match names already seen
+            except Exception:
+                traceback.print_exc()
             progress("Checking season premieres, finales, and this week’s episodes…")
             try:
                 compute_extras(conn, tv)

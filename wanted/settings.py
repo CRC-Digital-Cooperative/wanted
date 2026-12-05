@@ -139,9 +139,36 @@ def public(cfg) -> dict:
                       "cable": bool(getattr(cfg, "streaming_cable", False)),
                       "region": getattr(cfg, "streaming_region", "US")},
         "unfinished": {"unfinished_days": int(getattr(cfg, "unfinished_days", 14) or 14)},
+        "rss": _rss_public(cfg),
     }
     out.update(running_restart_needed(cfg))
     return out
+
+
+def _rss_public(cfg) -> dict:
+    from . import rssfeed
+    url = getattr(cfg, "rss_feed_url", "") or ""
+    # Only the site name is ever sent back to the page: the rest of the address is a private key.
+    feed = {"set": bool(url), "last4": "", "source": getattr(cfg, "rss_source", ""),
+            "host": (urllib.parse.urlparse(url).hostname or "") if url else ""}
+    return {"feed": feed, "minutes": int(getattr(cfg, "rss_minutes", 15) or 15), "status": rssfeed.status(cfg)}
+
+
+def test_rss(cfg, url=None) -> dict:
+    from . import rssfeed
+    url = (url or getattr(cfg, "rss_feed_url", "") or "").strip()
+    if not url:
+        return {"ok": False, "error": "Paste the RSS feed address first."}
+    if not rssfeed.valid_url(url):
+        return {"ok": False, "error": "That doesn’t look like a web address. It should start with https://"}
+    probe = _Probe(cfg, rss_feed_url=url)
+    try:
+        items = rssfeed.fetch(probe, url, timeout=20)
+    except Exception as e:
+        return {"ok": False, "error": rssfeed.friendly_error(e)}
+    if not items:
+        return {"ok": True, "detail": "The feed answered but has no items right now"}
+    return {"ok": True, "detail": f"The feed works: {len(items)} item{'s' if len(items) != 1 else ''} right now"}
 
 
 def _version() -> str:
@@ -462,6 +489,42 @@ def save_section(cfg, section: str, body: dict) -> dict:
                                    "region": reg}})
         n = len(ids) + (1 if cable else 0)
         return {"ok": True, "message": f"Saved {n} service{'s' if n != 1 else ''}." if n else "Streaming services cleared."}
+    if section == "rss":
+        from . import rssfeed
+        url = configwrite.clean_value(body.get("feed_url") or "")
+        try:
+            mins = max(rssfeed.MIN_MINUTES, min(rssfeed.MAX_MINUTES, int(body.get("check_minutes") or getattr(cfg, "rss_minutes", 15) or 15)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Check every … minutes should be a number, like 15."}
+        if not url and not getattr(cfg, "rss_feed_url", ""):
+            return {"ok": False, "error": "Paste the RSS feed address first."}
+        upd = {"check_minutes": str(mins)}
+        msg = "RSS settings saved."
+        if url:
+            res = test_rss(cfg, url)
+            if not res["ok"]:
+                return {"ok": False, "error": res["error"]}
+            if url != getattr(cfg, "rss_feed_url", ""):
+                rssfeed.forget(cfg)          # a different feed: start fresh
+            upd["feed_url"] = url
+            msg = res["detail"] + ". Saved."
+        _write(cfg, {"rss": upd})
+        threading.Thread(target=rssfeed.poll, args=(cfg,), daemon=True).start()
+        return {"ok": True, "message": msg + f" Wanted checks it every {mins} minutes."}
+    if section == "rss_remove":
+        from . import rssfeed
+        _write(cfg, {"rss": {"feed_url": ""}})
+        rssfeed.forget(cfg)
+        msg = "RSS feed removed, and the names Wanted remembered from it were deleted."
+        if getattr(cfg, "rss_source", "") == "env":
+            msg += " The RSS_FEED_URL environment variable is still set, so Wanted keeps using that."
+        return {"ok": True, "message": msg}
+    if section == "rss_check":
+        from . import rssfeed
+        st = rssfeed.poll(cfg)
+        if st.get("error"):
+            return {"ok": False, "error": st["error"]}
+        return {"ok": True, "message": f"Checked: {st.get('items', 0)} items in the feed, {st.get('matched', 0)} matched to your shows."}
     if section == "unfinished":
         try:
             days = max(3, min(365, int(body.get("unfinished_days") or 14)))
