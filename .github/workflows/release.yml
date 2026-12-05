@@ -1,5 +1,5 @@
 name: Release
-# Push a tag like v1.2.0 to publish a downloadable zip on the Releases page.
+# Push a tag like v1.2.0 (or publish a release with a new tag on GitHub) to attach a downloadable zip on the Releases page.
 on:
   push:
     tags: ["v*"]
@@ -21,4 +21,10 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "wanted-${GITHUB_REF_NAME}.zip" --title "Wanted $GITHUB_REF_NAME" --generate-notes
+        run: |
+          # If the release was already made on GitHub's website, just attach the zip to it.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "wanted-${GITHUB_REF_NAME}.zip" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "wanted-${GITHUB_REF_NAME}.zip" --title "Wanted $GITHUB_REF_NAME" --generate-notes
+          fi
