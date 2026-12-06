@@ -9,3 +9,6 @@ wanted.html
 .venv/
 config.ini.bak
 .config-*.tmp
+packaging/wanted.ico
+build/
+dist/

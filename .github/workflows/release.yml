@@ -1,30 +1,123 @@
 name: Release
-# Push a tag like v1.2.0 (or publish a release with a new tag on GitHub) to attach a downloadable zip on the Releases page.
+# Publish a release with a new tag on GitHub (or push a tag like v1.2.0). This
+# workflow then attaches, to that release:
+#   wanted-<tag>.zip              the source zip (needs Python; Linux, Mac, Windows)
+#   Wanted-Windows-<tag>.zip      the Windows app (Wanted.exe, no Python needed)
+# and publishes the Docker image ghcr.io/crc-digital-cooperative/wanted:<version> and :latest.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build assets for, e.g. v2026.12.06"
+        required: true
 permissions:
   contents: write
+  packages: write
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s tests
-      - name: Build zip
-        run: |
-          git archive --format=zip --prefix=wanted/ -o "wanted-${GITHUB_REF_NAME}.zip" HEAD -- . ':!tests' ':!.github'
-          unzip -l "wanted-${GITHUB_REF_NAME}.zip" | tail -1
-      - name: Publish release
+
+  prepare:
+    # Make sure the release exists before the build jobs upload to it.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Create the release if it was only tagged
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # If the release was already made on GitHub's website, just attach the zip to it.
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "wanted-${GITHUB_REF_NAME}.zip" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "wanted-${GITHUB_REF_NAME}.zip" --title "Wanted $GITHUB_REF_NAME" --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Wanted $TAG" --generate-notes --verify-tag
           fi
+
+  source-zip:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build zip
+        run: |
+          git archive --format=zip --prefix=wanted/ -o "wanted-${TAG}.zip" HEAD -- . ':!tests' ':!.github' ':!packaging' ':!Dockerfile' ':!.dockerignore'
+          unzip -l "wanted-${TAG}.zip" | tail -1
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "wanted-${TAG}.zip" --clobber
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pyinstaller tzdata
+      - name: Build and smoke-test Wanted.exe
+        shell: pwsh
+        run: ./packaging/build_windows.ps1 -Version "$env:TAG"
+      - name: Attach to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:TAG" "dist/Wanted-Windows-$env:TAG.zip" --clobber
+
+  docker:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for a smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: wanted:smoke
+      - run: ./packaging/smoke_docker.sh wanted:smoke
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=match,pattern=v(.*),group=1,value=${{ env.TAG }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=Wanted
+            org.opencontainers.image.description=Private, read-only dashboard of missing TV episodes for Plex and Jellyfin
+            org.opencontainers.image.url=https://crcdigital.me/wanted
+      - name: Build and publish (amd64, arm64, armv7)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

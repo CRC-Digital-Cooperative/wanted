@@ -16,6 +16,7 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from wanted.paths import CONFIG_PATH
 from wanted.config import Config
 from wanted.db import DATA_DIR, CACHE_DIR, db, init_db, meta_get
 from wanted.logutil import setup_logging
@@ -26,7 +27,7 @@ from wanted.tvmaze import TVmaze
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Wanted — local missing-episode dashboard (read-only).")
-    p.add_argument("--config", default=str(APP_DIR / "config.ini"), help="Path to config.ini")
+    p.add_argument("--config", default=str(CONFIG_PATH), help="Path to config.ini")
     p.add_argument("--refresh", action="store_true", help="Run a refresh and exit (no web UI).")
     p.add_argument("--serve", action="store_true", help="Start the web UI after a refresh.")
     p.add_argument("--no-qbit", action="store_true", help="Skip qBittorrent even if enabled in config.")
@@ -42,6 +43,18 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     from wanted.httputil import RedactingStream, register_config
+    import os
+    # A copy started without a console (e.g. relaunched by "Restart app now" on
+    # Windows) can have no stdout/stderr; write to nowhere instead of crashing.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # e.g. a Windows console that can't show "→"
+        except Exception:
+            pass
     holder = {}
     secrets_fn = lambda: holder["cfg"].secret_values() if "cfg" in holder else []
     sys.stdout = RedactingStream(sys.stdout, secrets_fn)

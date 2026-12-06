@@ -7,9 +7,11 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent.parent
+from .paths import HOME_DIR, RESOURCE_DIR
+
+APP_DIR = RESOURCE_DIR
 # WANTED_DATA_DIR lets tests and trial runs use a separate folder (never the real data/).
-DATA_DIR = Path(os.environ["WANTED_DATA_DIR"]).resolve() if os.environ.get("WANTED_DATA_DIR") else APP_DIR / "data"
+DATA_DIR = Path(os.environ["WANTED_DATA_DIR"]).resolve() if os.environ.get("WANTED_DATA_DIR") else HOME_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache" / "tvmaze"
 POSTER_DIR = DATA_DIR / "posters"
 DB_PATH = DATA_DIR / "wanted.db"

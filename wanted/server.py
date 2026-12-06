@@ -6,8 +6,10 @@ a Requests tab for the admin.
 """
 from __future__ import annotations
 
+import html
 import http.server
 import json
+import os
 import re
 import secrets as _secrets
 import sys
@@ -24,6 +26,7 @@ from . import family as F
 from . import health
 from . import refresh as R
 from . import whatson
+from .paths import RESTART_HOW, runtime
 from .db import DATA_DIR, TEMPLATE, db, household_uid, load_secret, meta_get
 from .util import APP_VERSION, ISSUES_LABEL, ISSUES_URL, SUPPORT_LABEL, SUPPORT_URL
 from . import autosched
@@ -33,11 +36,11 @@ from . import settings as S
 from . import foryou as FY
 
 FRIENDLY = {
-    "not_found": "The app needs a restart: run systemctl --user restart plex-wanted",
+    "not_found": "The app needs a restart. To restart, " + RESTART_HOW + ".",
     "login_required": "Please sign in again.",
     "forbidden": "Only the admin can do that.",
     "bad_request": "Something was missing from that request. Reload the page and try again.",
-    "server_error": "Something went wrong on the app. Try again, and if it keeps happening restart it with systemctl --user restart plex-wanted",
+    "server_error": "Something went wrong on the app. Try again, and if it keeps happening restart it. To restart, " + RESTART_HOW + ".",
     "rate_limited": "Too many wrong PINs. Wait a minute and try again.",
     "bad_login": "That PIN didn’t match. Try again.",
 }
@@ -351,6 +354,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             page = brand_page(page, ml if ml in ("Plex", "Jellyfin") else "Plex")
             blob = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
             page = page.replace("__BOOTSTRAP_JSON__", blob)
+            page = page.replace("__RESTART_HOW__", html.escape(RESTART_HOW, quote=True))
             page = page.replace("__THEME__", payload.get("theme") or "auto")
             self._csp_nonce = _secrets.token_urlsafe(18)
             page = page.replace("__CSP_NONCE__", self._csp_nonce)
@@ -930,17 +934,25 @@ def _attach_for(main):
 
 def serve(cfg, tv):
     secret = load_secret()
-    try:
-        httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
-    except OSError as e:
-        if getattr(e, "errno", None) in (98, 48, 10048):
+    # After "Restart app now" on Windows the old copy may still hold the port
+    # for a moment, so the new copy keeps trying for a few seconds.
+    tries = 40 if os.environ.pop("WANTED_RESTARTED", "") == "1" else 1
+    while True:
+        try:
+            httpd = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
+            break
+        except OSError as e:
+            if getattr(e, "errno", None) not in (98, 48, 10048) and getattr(e, "winerror", None) != 10048:
+                raise
+            tries -= 1
+            if tries > 0:
+                time.sleep(0.25)
+                continue
             sys.stderr.write(
                 f"Port {cfg.port} is already in use. Another copy of Wanted is probably running.\n"
-                "If you use the background service, restart it with: systemctl --user restart plex-wanted\n"
-                "Otherwise stop the old copy with: pkill -f plex_wanted.py\n"
+                f"Close the other copy first. To restart Wanted, {RESTART_HOW}.\n"
             )
             return 1
-        raise
     httpd.daemon_threads = True
     httpd.secret = secret  # type: ignore
     httpd.cfg = cfg  # type: ignore
@@ -961,7 +973,9 @@ def serve(cfg, tv):
             traceback.print_exc()
     shown = "127.0.0.1" if cfg.host in ("0.0.0.0", "") else cfg.host
     print(f"Wanted {APP_VERSION} is running at http://{shown}:{cfg.port}/", flush=True)
-    if cfg.host in ("0.0.0.0", ""):
+    if runtime() == "docker":
+        print("  (Inside Docker: open it at the port you published, e.g. http://<server-ip>:8787/)", flush=True)
+    elif cfg.host in ("0.0.0.0", ""):
         try:
             from . import netinfo
             ad = netinfo.addresses(cfg.port)
@@ -974,6 +988,11 @@ def serve(cfg, tv):
         if not cfg.family_mode:
             print("Warning: Wanted is shared on your network but Family sharing is off, so anyone who can reach it "
                   "has admin access. Turn on Family sharing under Settings → Sharing.", flush=True)
+    if runtime() == "windows-app" and not os.environ.get("WANTED_NO_BROWSER"):
+        # Double-clicking Wanted.exe should land on the page, not just a console window.
+        import webbrowser
+        threading.Timer(1.0, webbrowser.open, args=(f"http://{shown}:{cfg.port}/",)).start()
+        print("Leave this window open while you use Wanted. Close it to stop.", flush=True)
     if cfg.family_mode:
         print("Family sharing is on: people on your home network sign in with their name and PIN.", flush=True)
     print("Press Ctrl+C to stop.", flush=True)

@@ -49,10 +49,16 @@ Default address: [http://127.0.0.1:8787/](http://127.0.0.1:8787/) (this computer
 
 ## Windows setup
 
-1. Install **Python 3.9 or newer** from [https://www.python.org/downloads/](https://www.python.org/downloads/). In the installer, check **Add python.exe to PATH**.
-2. Copy the `plex-wanted` folder to this download machine (for example `C:\Users\You\plex-wanted`).
-3. Double-click `start.bat`. Leave the window open and open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) in your browser.
+**The easy way (no Python needed):**
+
+1. On the [latest release](https://github.com/CRC-Digital-Cooperative/wanted/releases/latest), download **Wanted-Windows-….zip**.
+2. Unzip it somewhere you can write to, like `Documents\Wanted` (not Program Files).
+3. Double-click **Wanted.exe**. A small window opens and your browser opens [http://127.0.0.1:8787/](http://127.0.0.1:8787/). Leave the window open while you use Wanted; close it to stop. The first time, Windows may say “Windows protected your PC” because the app is new and not signed yet: click **More info**, then **Run anyway**.
 4. The first time, Wanted opens **⚙ Settings** with a short welcome. Enter your Plex address and token, click **Test connection**, tick your TV libraries, and click **Save**. Then click **Refresh now**; the first refresh can take a few minutes. (Details: *Settings* below.)
+
+Your settings (`config.ini`) and data (`data\`) are kept next to `Wanted.exe`. To update, unzip the new version over the same folder. To start Wanted when you sign in, put a shortcut to `Wanted.exe` in the folder that opens from **Win+R → `shell:startup`**. **Restart app now** in Settings works here too.
+
+**With Python instead:** install **Python 3.9 or newer** from [python.org](https://www.python.org/downloads/) (check **Add python.exe to PATH**), download the source zip (`wanted-….zip`) from the release, unzip it, and double-click `start.bat`.
 
 Keep `config.ini` private. It may hold your Plex token and qBittorrent password. Do not email it, share it, or check it into git.
 
@@ -162,6 +168,38 @@ python3 plex_wanted.py --days 28 --years 2 --refresh
 python3 plex_wanted.py --all-shows --refresh
 python3 plex_wanted.py --show "9-1-1"
 ```
+
+## Docker
+
+An image for amd64, arm64 and 32-bit ARM (Raspberry Pi) is published with every release:
+
+```
+docker run -d --name wanted -p 8787:8787 -v wanted-config:/config \
+  --restart unless-stopped ghcr.io/crc-digital-cooperative/wanted:latest
+```
+
+Or with Docker Compose:
+
+```yaml
+services:
+  wanted:
+    image: ghcr.io/crc-digital-cooperative/wanted:latest
+    container_name: wanted
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./wanted-config:/config
+    environment:
+      - TZ=America/Chicago
+    restart: unless-stopped
+```
+
+Then open `http://<your-server>:8787/`. Because the app is reachable from your network, the first visit asks you to create the admin (a name and PIN); then **⚙ Settings** walks you through the rest, the same as everywhere else. Nothing needs to be set with environment variables, and you never edit `config.ini` by hand.
+
+- `config.ini` and `data/` are kept in `/config`, so keep that on a volume and your settings survive updates. The app runs as user 1000; with a bind mount like `./wanted-config`, make sure that folder is writable by uid 1000 (or add `user: "1000:1000"` to match your own user).
+- Inside the container, `127.0.0.1` means the container itself. In Settings, give Plex, Jellyfin and your download client by their LAN address (like `http://192.168.1.10:32400`), not `127.0.0.1`. On Linux you can instead use `network_mode: host` (drop `ports:`) to make `127.0.0.1` reach the host.
+- The container always listens on 8787 inside; change the outside port in `-p` / `ports:`. `wanted.local` (avahi) isn’t used in Docker.
+- Update: `docker pull ghcr.io/crc-digital-cooperative/wanted:latest`, then recreate the container (`docker compose up -d`). To restart: `docker restart wanted`.
 
 ## Plex or Jellyfin
 
@@ -417,4 +455,6 @@ Full details: [PRIVACY.md](PRIVACY.md).
 
 ## Requirements
 
-Python 3.9+, standard library only. No `pip` packages.
+- **Windows app:** Windows 10 or 11 (64-bit). Nothing else to install.
+- **Docker:** any host that runs Linux containers (amd64, arm64 or armv7).
+- **From source:** Python 3.9+, standard library only. No `pip` packages.
