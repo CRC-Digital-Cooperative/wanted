@@ -6,7 +6,7 @@ name: Release
 # and publishes the Docker image ghcr.io/crc-digital-cooperative/wanted:<version> and :latest.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "V*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -107,7 +107,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=match,pattern=v(.*),group=1,value=${{ env.TAG }}
+            type=match,pattern=[vV](.*),group=1,value=${{ env.TAG }}
             type=raw,value=latest
           labels: |
             org.opencontainers.image.title=Wanted
