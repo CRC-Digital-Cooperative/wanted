@@ -51,7 +51,7 @@ Default address: [http://127.0.0.1:8787/](http://127.0.0.1:8787/) (this computer
 
 **The easy way (no Python needed):**
 
-1. On the [latest release](https://github.com/CRC-Digital-Cooperative/wanted/releases/latest), download **Wanted-Windows-….zip**.
+1. On the [latest release](https://github.com/CRC-Digital-Cooperative/wanted/releases/latest), download **Wanted-Windows.zip**.
 2. Unzip it somewhere you can write to, like `Documents\Wanted` (not Program Files).
 3. Double-click **Wanted.exe**. A small window opens and your browser opens [http://127.0.0.1:8787/](http://127.0.0.1:8787/). Leave the window open while you use Wanted; close it to stop. The first time, Windows may say “Windows protected your PC” because the app is new and not signed yet: click **More info**, then **Run anyway**.
 4. The first time, Wanted opens **⚙ Settings** with a short welcome. Enter your Plex address and token, click **Test connection**, tick your TV libraries, and click **Save**. Then click **Refresh now**; the first refresh can take a few minutes. (Details: *Settings* below.)

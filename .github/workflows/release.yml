@@ -2,7 +2,7 @@ name: Release
 # Publish a release with a new tag on GitHub (or push a tag like v1.2.0). This
 # workflow then attaches, to that release:
 #   wanted-<tag>.zip              the source zip (needs Python; Linux, Mac, Windows)
-#   Wanted-Windows-<tag>.zip      the Windows app (Wanted.exe, no Python needed)
+#   Wanted-Windows.zip            the Windows app (Wanted.exe, no Python needed)
 # and publishes the Docker image ghcr.io/crc-digital-cooperative/wanted:<version> and :latest.
 on:
   push:
@@ -79,7 +79,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" "dist/Wanted-Windows-$env:TAG.zip" --clobber
+        run: gh release upload "$env:TAG" "dist/Wanted-Windows.zip" --clobber
 
   docker:
     needs: prepare

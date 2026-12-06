@@ -1,7 +1,7 @@
 # Build the Windows app and check that it starts. Run from the repo root on Windows:
 #   pwsh packaging/build_windows.ps1 -Version v2026.12.06
 # Needs Python 3.12 with pyinstaller and tzdata installed (pip install pyinstaller tzdata).
-# Output: dist/Wanted-Windows-<Version>.zip (unzip anywhere, double-click Wanted.exe).
+# Output: dist/Wanted-Windows.zip (fixed name, so crcdigital.me can link to releases/latest/download/Wanted-Windows.zip) (unzip anywhere, double-click Wanted.exe).
 param([string]$Version = "dev")
 $ErrorActionPreference = "Stop"
 
@@ -55,7 +55,7 @@ try {
 }
 
 New-Item -ItemType Directory -Force dist | Out-Null
-$zip = "dist/Wanted-Windows-$Version.zip"
+$zip = "dist/Wanted-Windows.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path dist/Wanted -DestinationPath $zip
 Write-Host "Built $zip"
