@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import configwrite, netinfo
 from .db import APP_DIR
+from .paths import RESTART_HOW
 from .httputil import http_json, opener_for
 from .util import CLIENT_ID, UA
 
@@ -632,7 +633,7 @@ def save_section(cfg, section: str, body: dict) -> dict:
         rn = running_restart_needed(cfg)
         msg = "Sharing settings saved." + note
         if rn["restart_needed"]:
-            msg += " Restart the app to apply: systemctl --user restart plex-wanted"
+            msg += " Restart the app to apply. To restart, " + RESTART_HOW + "."
         return dict({"ok": True, "message": msg}, **rn)
     if section == "localname":
         on = _bool(body.get("local_name", getattr(cfg, "local_name", False)))
@@ -669,12 +670,24 @@ def _port_free(host: str, port: int) -> bool:
 # restart
 # ---------------------------------------------------------------------------
 def can_restart() -> bool:
-    return os.name == "posix"
+    return os.name in ("posix", "nt")
+
+
+def _restart_argv() -> list:
+    # The Windows app (and any frozen build) is its own executable: argv[0] is
+    # Wanted.exe itself, so don't pass it twice.
+    if getattr(sys, "frozen", False):
+        return [sys.executable] + sys.argv[1:]
+    return [sys.executable] + list(sys.argv)
 
 
 def restart_soon(delay: float = 0.6) -> None:
-    """Replace this process with a fresh copy of itself (same PID, so systemd
-    keeps tracking it). Sockets are closed on exec, so the port is freed."""
+    """Start a fresh copy of the app.
+
+    On Linux/macOS/Docker the process replaces itself (same PID, so systemd and
+    Docker keep tracking it); sockets are closed on exec, so the port is freed.
+    On Windows exec isn't a real replacement, so start a new copy in the same
+    window and exit; the new copy waits for the port to free up (see serve)."""
     def go():
         time.sleep(delay)
         try:
@@ -682,6 +695,12 @@ def restart_soon(delay: float = 0.6) -> None:
             sys.stderr.flush()
         except Exception:
             pass
-        argv = [sys.executable] + [a for a in sys.argv]
-        os.execv(sys.executable, argv)
+        argv = _restart_argv()
+        if os.name == "nt":
+            import subprocess
+            env = dict(os.environ, WANTED_RESTARTED="1")
+            # Inherit this window's output so the new copy prints into the same window.
+            subprocess.Popen(argv, env=env, close_fds=False)
+            os._exit(0)
+        os.execv(argv[0], argv)
     threading.Thread(target=go, daemon=True).start()

@@ -1,0 +1,36 @@
+name: Build apps
+# On pull requests: build the Windows app and the Docker image and check they
+# start, so a release never ships a broken download. The Windows zip is kept as
+# a workflow artifact for trying it before release.
+on:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pyinstaller tzdata
+      - name: Build and smoke-test Wanted.exe
+        shell: pwsh
+        run: ./packaging/build_windows.ps1 -Version "pr-${{ github.event.pull_request.number || github.run_number }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wanted-Windows
+          path: dist/Wanted-Windows.zip
+          retention-days: 14
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: wanted:smoke
+      - run: ./packaging/smoke_docker.sh wanted:smoke

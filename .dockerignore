@@ -1,0 +1,13 @@
+.git
+.github
+tests
+data
+config.ini
+config.ini.bak
+.config-*.tmp
+**/__pycache__
+*.pyc
+packaging
+build
+dist
+.venv

@@ -817,7 +817,7 @@
 <body>
   <div class="app" id="app">
     <div id="restart-banner" class="restart-banner hidden">
-      <span><strong>The app needs a restart:</strong> run <code>systemctl --user restart plex-wanted</code></span>
+      <span><strong>The app needs a restart.</strong> To restart, __RESTART_HOW__.</span>
       <button class="btn" type="button" id="btn-restart-reload">Reload page</button>
     </div>
 
@@ -1064,7 +1064,7 @@
     // Must match APP_VERSION in wanted/util.py. If the running server is
     // older (or newer) than this page, we ask for a restart.
     const PAGE_VERSION = "2026.12.03b";
-    const RESTART_MSG = "The app needs a restart: run systemctl --user restart plex-wanted";
+    const RESTART_MSG = "The app needs a restart. To restart, __RESTART_HOW__.";
     const $ = (s, el=document) => el.querySelector(s);
     const $$ = (s, el=document) => [...el.querySelectorAll(s)];
     let state = { shows: [], wanted: [], status: {}, family_mode: false, user: null, dontcare: [], my_requests: {}, pending_requests: 0 };
@@ -1133,7 +1133,7 @@
       }
       let r;
       try { r = await fetch(path, init); }
-      catch (e) { throw new ApiErr("offline", "Can’t reach the app. If it stopped, start it with: systemctl --user restart plex-wanted", 0); }
+      catch (e) { throw new ApiErr("offline", "Can’t reach the app. If it stopped, start it again. To restart, __RESTART_HOW__.", 0); }
       checkServerVersion(r.headers.get("X-App-Version"));
       let data = null;
       try { data = await r.json(); } catch (e) { data = null; }
@@ -4108,7 +4108,7 @@
       const tvChosen = settings.libs ? p.libraries.filter(n => tvNames.includes(n)) : p.libraries;
       const restart = d.restart_needed ? `<div class="set-card restart">
           <strong>Restart needed.</strong> The sharing settings you saved (${esc(d.changed.join(", "))}) take effect after a restart.
-          <div style="margin-top:8px"><code>systemctl --user restart plex-wanted</code></div>
+          <div style="margin-top:8px">To restart, __RESTART_HOW__.</div>
           ${d.can_restart ? `<button class="btn btn-primary" id="btn-restart" type="button" style="margin-top:10px">Restart app now</button>` : ""}
         </div>` : "";
       const welcome = d.needs_setup ? `<div class="set-card welcome"><h3>Welcome to Wanted</h3>
@@ -4615,7 +4615,7 @@
           if (r.ok || r.type === "opaque") { location.href = target; return; }
         } catch (e) {}
       }
-      banner(`The app didn’t come back at ${base}. Run: systemctl --user restart plex-wanted`, false);
+      banner(`The app didn’t come back at ${base}. To restart, __RESTART_HOW__.`, false);
     }
 
     // ---------- admin People tab ----------
