@@ -100,11 +100,11 @@ python plex_wanted.py --show "9-1-1"
 
 You need Python 3.9 or newer (`python3 --version`). Linux Mint 21+ ships 3.10 or 3.12. No `pip` packages are required.
 
-1. Copy the `plex-wanted` folder to this download machine (for example `~/plex-wanted`).
+1. On the [latest release](https://github.com/CRC-Digital-Cooperative/wanted/releases/latest), download **Wanted-Linux.zip** and unzip it in your home folder. It makes a `wanted` folder.
 2. In a terminal:
 
 ```
-cd ~/plex-wanted
+cd ~/wanted
 chmod +x start.sh
 ./start.sh
 ```
@@ -126,8 +126,8 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/plex-wanted
-ExecStart=/usr/bin/python3 %h/plex-wanted/plex_wanted.py
+WorkingDirectory=%h/wanted
+ExecStart=/usr/bin/python3 %h/wanted/plex_wanted.py
 Restart=on-failure
 
 [Install]
@@ -156,7 +156,7 @@ Use `daily_refresh = off` to turn it off. If the service wasn’t running at 2:0
 **cron** is optional, only if you want a backup refresh when the app isn’t running:
 
 ```
-30 6 * * * /usr/bin/python3 $HOME/plex-wanted/plex_wanted.py --refresh
+30 6 * * * /usr/bin/python3 $HOME/wanted/plex_wanted.py --refresh
 ```
 
 ### Command line
@@ -409,7 +409,7 @@ A show you track from TVmaze search, *What’s on*, or a family request before i
 
 ## Updating
 
-1. Download the new `plex-wanted.zip` and unzip it inside `~/Downloads`, letting it replace the old files (it unpacks into `~/Downloads/plex-wanted`).
+1. Download the new **Wanted-Linux.zip** from the [latest release](https://github.com/CRC-Digital-Cooperative/wanted/releases/latest) and unzip it in the same place as before, letting it replace the old files (it unpacks into a `wanted` folder). If you installed an older copy into a `plex-wanted` folder, unzip the new one there instead, or move your `config.ini` and `data/` into the new folder.
 2. Your `config.ini` and the `data/` folder are not in the zip, so your settings, tracked shows, and family accounts are kept.
 3. Restart the service so the new code is running:
 
