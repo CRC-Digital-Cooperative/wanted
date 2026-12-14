@@ -14,18 +14,23 @@ on:
       tag:
         description: "Existing release tag to (re)build assets for, e.g. v2026.12.06"
         required: true
+      ref:
+        description: "Code to build (branch, tag or commit). Leave empty to build the tag itself; use main to rebuild a release that was tagged too early."
+        required: false
+        default: ""
 permissions:
   contents: write
   packages: write
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  SRC: ${{ github.event.inputs.ref || github.event.inputs.tag || github.ref_name }}
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -38,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC }}
       - name: Create the release if it was only tagged
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC }}
       - name: Show the release's version in the app
         run: |
           python3 packaging/stamp_version.py "$TAG"
@@ -74,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -96,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SRC }}
       - name: Show the release's version in the app
         run: python3 packaging/stamp_version.py "$TAG"
       - uses: docker/setup-qemu-action@v3
