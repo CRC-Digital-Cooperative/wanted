@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 PAGE = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+from wanted.util import APP_VERSION  # noqa: E402
 TPL = ROOT / ".github" / "ISSUE_TEMPLATE"
 
 
@@ -22,8 +23,8 @@ class FeedbackLinkTest(unittest.TestCase):
         from wanted import util
         self.assertEqual(util.ISSUES_URL, "https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose")
         self.assertEqual(util.SUPPORT_URL, "https://ko-fi.com/celliotth")
-        self.assertEqual(util.APP_VERSION, "2026.12.03b")
-        self.assertIn('const PAGE_VERSION = "2026.12.03b"', PAGE)
+        self.assertRegex(util.APP_VERSION, r"^\d{4}\.\d{2}\.\d{2}")
+        self.assertIn(f'const PAGE_VERSION = "{util.APP_VERSION}"', PAGE)
 
     def test_footer_link_is_plain_and_secondary(self):
         tag = re.search(r'<a[^>]+id="issues-link"[^>]*>', PAGE).group(0)
@@ -158,7 +159,7 @@ class BootstrapTest(unittest.TestCase):
     def test_bootstrap(self):
         d = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/bootstrap", timeout=10).read())
         self.assertEqual(d["feedback"]["url"], "https://github.com/CRC-Digital-Cooperative/wanted/issues/new/choose")
-        self.assertEqual(d["app_info"], {"version": "2026.12.03b", "media": "No media server", "downloads": "None"})
+        self.assertEqual(d["app_info"], {"version": APP_VERSION, "media": "No media server", "downloads": "None"})
         self.assertEqual(d["donate"]["url"], "https://ko-fi.com/celliotth")
 
     def test_csp_unchanged(self):
