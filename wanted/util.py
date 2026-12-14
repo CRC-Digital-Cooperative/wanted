@@ -12,7 +12,7 @@ EP_CODE_RE = re.compile(r"S(\d+)E(\d+)", re.I)
 EP_ALT_RE = re.compile(r"(?:^|[.\s_\-])(\d{1,2})x(\d{1,3})(?:[.\s_\-]|$)", re.I)
 UA = "PlexWanted/1.0 (local read-only missing-episode helper)"
 CLIENT_ID = "plex-wanted-local"
-APP_VERSION = "2026.12.03b"
+APP_VERSION = "2026.12.14"
 # The support link is part of the app, not a setting: everyone who gets a copy sees this one.
 # Shown as a plain link (new tab, no referrer, no script). Any donate_url in config.ini is ignored.
 SUPPORT_URL = "https://ko-fi.com/celliotth"

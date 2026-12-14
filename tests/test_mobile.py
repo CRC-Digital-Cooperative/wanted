@@ -27,7 +27,7 @@ class MobileLayoutTest(unittest.TestCase):
     def test_versions_match(self):
         m = re.search(r'PAGE_VERSION\s*=\s*"([^"]+)"', PAGE)
         self.assertEqual(m.group(1), APP_VERSION)
-        self.assertEqual(APP_VERSION, "2026.12.03b")
+        self.assertRegex(APP_VERSION, r"^\d{4}\.\d{2}\.\d{2}")
 
     def test_manifest_unchanged(self):
         self.assertEqual(MANIFEST["display"], "standalone")
