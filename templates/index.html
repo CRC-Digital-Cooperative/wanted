@@ -969,6 +969,12 @@
             <option value="stalled">Stalled</option>
             <option value="downloaded">Downloaded, not in Plex</option>
           </select>
+          <select class="sort-box hidden" id="wanted-feed" title="Only episodes with this RSS feed status">
+            <option value="">Any RSS status</option>
+            <option value="rss">In RSS</option>
+            <option value="new">Too new</option>
+            <option value="other" title="Downloading, stalled or downloaded: no RSS badge">Other (no RSS badge)</option>
+          </select>
           <button class="chip" id="wanted-new-only" type="button" title="Only show what’s new since your last visit">New only</button>
         </div>
         <div id="wanted-newbar" class="new-bar hidden"></div>
@@ -1995,6 +2001,7 @@
       });
       $("#wanted-new-only").addEventListener("click", () => { newOnly = !newOnly; renderWanted(); });
       $("#wanted-state").addEventListener("change", renderWanted);
+      $("#wanted-feed").addEventListener("change", renderWanted);
       $("#hide-complete").addEventListener("click", ev => {
         ev.stopImmediatePropagation();
         hideComplete = !hideComplete;
@@ -2376,6 +2383,8 @@
           </div>`;
     }
     function epState(e) { return e.downloaded ? "downloaded" : (e.qstate === "stalled" || e.qstate === "downloading" ? e.qstate : "missing"); }
+    // Which RSS badge a row shows (see rssTag): only plain missing episodes get one.
+    function epFeed(e) { return epState(e) !== "missing" ? "other" : (e.rss ? "rss" : "new"); }
     function renderStats() {
       const box = $("#stats-row");
       const st = state.stats || (state.status && state.status.stats);
@@ -2391,7 +2400,8 @@
       $$("[data-stat]", box).forEach(b => b.addEventListener("click", () => {
         const go = b.dataset.stat;
         if (!go) return;
-        view = "wanted"; const sel = $("#wanted-state"); if (sel) sel.value = go; render();
+        view = "wanted"; const sel = $("#wanted-state"); if (sel) sel.value = go;
+        const feed = $("#wanted-feed"); if (feed) feed.value = ""; render();
       }));
     }
     function renderWantedNewBar() {
@@ -2423,6 +2433,11 @@
       if (newOnly) rows = rows.map(s => Object.assign({}, s, { missing: s.missing.filter(isNewEp) })).filter(s => s.missing.length);
       const wst = ($("#wanted-state") || {}).value || "";
       if (wst) rows = rows.map(s => Object.assign({}, s, { missing: s.missing.filter(e => epState(e) === wst) })).filter(s => s.missing.length);
+      // RSS status filter: only offered while a feed is set up.
+      const feedSel = $("#wanted-feed");
+      if (feedSel) { feedSel.classList.toggle("hidden", !rssOn()); if (!rssOn()) feedSel.value = ""; }
+      const wfeed = (feedSel || {}).value || "";
+      if (wfeed) rows = rows.map(s => Object.assign({}, s, { missing: s.missing.filter(e => epFeed(e) === wfeed) })).filter(s => s.missing.length);
       const box = $("#wanted-body");
       if (!rows.length) {
         box.innerHTML = `<div class="empty">${newOnly ? "Nothing new since your last visit." : state.wanted.length ? "No shows match that filter." : (isAdmin() ? "Nothing to find. Track a running show, or hit Refresh." : "Nothing on the list right now.")}</div>`;
