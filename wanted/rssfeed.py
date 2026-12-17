@@ -36,21 +36,14 @@ _STARTED = False
 
 
 def ensure_tables(conn) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS rss_seen (
-            title TEXT PRIMARY KEY,
-            first_seen REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS rss_hits (
-            show_id INTEGER NOT NULL,
-            season INTEGER NOT NULL,
-            episode INTEGER NOT NULL,
-            title TEXT,
-            first_seen REAL,
-            PRIMARY KEY (show_id, season, episode)
-        );
-        """
+    # Plain execute() (not executescript, which commits first): this runs in the
+    # middle of a refresh and must not commit that refresh's half-done work.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rss_seen (title TEXT PRIMARY KEY, first_seen REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rss_hits (show_id INTEGER NOT NULL, season INTEGER NOT NULL, "
+        "episode INTEGER NOT NULL, title TEXT, first_seen REAL, PRIMARY KEY (show_id, season, episode))"
     )
 
 
@@ -75,6 +68,8 @@ def parse_feed(raw: bytes) -> list:
     if b"<!doctype" in head or b"<!entity" in raw.lower():
         raise ValueError("The feed has a DOCTYPE or entity in it, which Wanted doesn’t read.")
     root = ET.fromstring(raw)
+    if root.tag.rsplit("}", 1)[-1].lower() not in ("rss", "feed", "rdf"):
+        raise ValueError("That address didn’t return an RSS feed.")
     out = []
     for el in root.iter():
         tag = el.tag.rsplit("}", 1)[-1].lower()
@@ -155,8 +150,8 @@ def rebuild_hits(conn) -> int:
     shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
     seen = list(conn.execute("SELECT title, first_seen FROM rss_seen ORDER BY first_seen"))
     hits = {}
-    for r in seen:
-        for key, name in qbit.match_to_shows([{"name": r["title"]}], shows).items():
+    for r in seen:  # shows are matched in place (title keys are built once, not per name)
+        for key, name in qbit.match_to_shows([{"name": r["title"]}], shows, copy=False).items():
             if key not in hits:
                 hits[key] = (name, r["first_seen"])
     conn.execute("DELETE FROM rss_hits")
@@ -192,6 +187,8 @@ def poll(cfg) -> dict:
         return status(cfg)
     with _LOCK:
         now = time.time()
+        if not enabled(cfg):
+            return status(cfg)
         try:
             items = fetch(cfg)
             err = ""
@@ -230,8 +227,22 @@ def status(cfg) -> dict:
     return out
 
 
+def replace_feed(save) -> None:
+    """Switch to a different feed: save() writes the new address; only if that works is the
+    old feed's history cleared. Both happen under the poll lock, so a poll of the old
+    address can't land in between."""
+    with _LOCK:
+        save()
+        _forget()
+
+
 def forget(cfg) -> None:
-    with _LOCK, db() as conn:
+    with _LOCK:
+        _forget()
+
+
+def _forget() -> None:
+    with db() as conn:
         ensure_tables(conn)
         conn.execute("DELETE FROM rss_seen")
         conn.execute("DELETE FROM rss_hits")

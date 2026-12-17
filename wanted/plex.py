@@ -78,18 +78,22 @@ def select_show_sections(dirs, configured) -> dict:
     found = [d.get("title") for d in show_dirs]
     wanted = [str(n).strip() for n in (configured or []) if str(n).strip()]
     used, fallback, warning = [], False, ""
+    missing = []
     if wanted:
-        exact = {n: d for d in show_dirs for n in wanted if d.get("title") == n}
-        # Preserve configured order, unique
-        used_names = [n for n in wanted if n in exact]
-        if not used_names:
-            lower = {d.get("title").lower(): d for d in show_dirs}
-            used_names = []
-            for n in wanted:
-                hit = lower.get(n.lower())
-                if hit and hit.get("title") not in used_names:
-                    used_names.append(hit.get("title"))
+        titles = {d.get("title"): d for d in show_dirs}
+        lower = {(d.get("title") or "").lower(): d for d in show_dirs}
+        used_names = []   # configured order, unique; exact name first, then any case
+        for n in wanted:
+            hit = titles.get(n) or lower.get(n.lower())
+            if not hit:
+                missing.append(n)
+            elif hit.get("title") not in used_names:
+                used_names.append(hit.get("title"))
         used = [d for d in show_dirs if d.get("title") in set(used_names)]
+    if used and missing:
+        # Some configured libraries are gone (renamed?): say so instead of dropping them quietly.
+        warning = ("No Plex libraries named " + ", ".join(missing) + ". Using: "
+                   + ", ".join(d.get("title") for d in used) + ".")
     if not used:
         used = show_dirs
         fallback = bool(wanted)

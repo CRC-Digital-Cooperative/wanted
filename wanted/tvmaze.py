@@ -90,18 +90,25 @@ class TVmaze:
         return cached_any
 
     def episodes(self, show_id: int):
+        return self.episodes_checked(show_id)[0]
+
+    def episodes_checked(self, show_id: int):
+        """(episodes, ok). ok is False when TVmaze couldn't be read and nothing was cached,
+        so an empty list means "unknown", not "this show has no episodes"."""
         name = f"episodes-{int(show_id)}"
         data, fresh = self._read_cache(name)
         if fresh and isinstance(data, list):
-            return data
+            return data, True
         try:
             status, fetched = self.get(f"https://api.tvmaze.com/shows/{int(show_id)}/episodes")
         except Exception:
-            return data if isinstance(data, list) else []
+            return (data, True) if isinstance(data, list) else ([], False)
         if status == 200 and isinstance(fetched, list):
             self._write_cache(name, fetched)
-            return fetched
-        return data if isinstance(data, list) else []
+            return fetched, True
+        if isinstance(data, list):
+            return data, True
+        return [], status == 404
 
     def seasons(self, show_id: int):
         """Season list (number, episodeOrder, premiereDate, endDate), cached."""

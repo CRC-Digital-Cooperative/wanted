@@ -789,13 +789,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/refresh":
-            if R.STATE.running:
+            # Claim the lock here, so "started" is only said when this request really starts one.
+            if R.STATE.running or not R.REFRESH_LOCK.acquire(blocking=False):
                 self.send_json({"ok": True, "already": True, **R.STATE.snapshot()})
                 return
 
             def job():
-                if not R.REFRESH_LOCK.acquire(blocking=False):
-                    return
                 try:
                     R.run_refresh(cfg, tv, full_status=bool(body.get("full")))
                 except Exception:
@@ -803,7 +802,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 finally:
                     R.REFRESH_LOCK.release()
 
-            threading.Thread(target=job, daemon=True).start()
+            try:
+                threading.Thread(target=job, daemon=True).start()
+            except BaseException:
+                R.REFRESH_LOCK.release()
+                raise
             self.send_json({"ok": True, "started": True})
             return
 

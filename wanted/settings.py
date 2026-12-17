@@ -280,7 +280,8 @@ def test_qbit(cfg, url=None, username=None, password=None) -> dict:
     url = (url if url is not None else cfg.qbit_url).strip().rstrip("/")
     if not _url_ok(url):
         return {"ok": False, "error": "Enter the qBittorrent Web UI address, like http://127.0.0.1:8080"}
-    probe = _Probe(cfg, qbit_url=url, qbit_user=(username if username is not None else cfg.qbit_user),
+    probe = _Probe(cfg, download_client="qbittorrent", qbit_url=url,
+                   qbit_user=(username if username is not None else cfg.qbit_user),
                    qbit_password=password or cfg.qbit_password)
     ok, detail, err = qbit.check_app(probe, timeout=8)
     if ok:
@@ -502,15 +503,19 @@ def save_section(cfg, section: str, body: dict) -> dict:
             return {"ok": False, "error": "Paste the RSS feed address first."}
         upd = {"check_minutes": str(mins)}
         msg = "RSS settings saved."
+        changed = False
         if url:
             res = test_rss(cfg, url)
             if not res["ok"]:
                 return {"ok": False, "error": res["error"]}
-            if url != getattr(cfg, "rss_feed_url", ""):
-                rssfeed.forget(cfg)          # a different feed: start fresh
+            changed = url != getattr(cfg, "rss_feed_url", "")
             upd["feed_url"] = url
             msg = res["detail"] + ". Saved."
-        _write(cfg, {"rss": upd})
+        if changed:
+            # A different feed: start fresh, but only once the new address is saved.
+            rssfeed.replace_feed(lambda: _write(cfg, {"rss": upd}))
+        else:
+            _write(cfg, {"rss": upd})
         threading.Thread(target=rssfeed.poll, args=(cfg,), daemon=True).start()
         return {"ok": True, "message": msg + f" Wanted checks it every {mins} minutes."}
     if section == "rss_remove":
