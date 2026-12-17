@@ -270,3 +270,55 @@ def parse_ignore_line(line: str):
     if not m:
         return None
     return m.group("title").strip(), int(m.group("season")), int(m.group("episode"))
+
+
+# ---------------------------------------------------------------------------
+# Forgiving title search (2026.12.17): "Always Murder in the building" should still
+# find "Only Murders in the Building". Used by both show searches.
+# ---------------------------------------------------------------------------
+_SEARCH_STOP = {"the", "a", "an", "of", "and", "in", "on", "at", "to", "for", "with", "&"}
+
+
+def _search_words(text: str) -> list:
+    t = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    t = t.replace("'", "").replace("’", "")
+    words = re.findall(r"[a-z0-9]+", t)
+    # "murders" and "murder" count as the same word
+    return [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words]
+
+
+def title_score(query: str, title: str) -> float:
+    """Share of the query's words (0..1) that appear in the title. Small words count less."""
+    qw = _search_words(query)
+    tw = set(_search_words(title))
+    if not qw or not tw:
+        return 0.0
+    total = got = 0.0
+    for w in qw:
+        weight = 0.3 if w in _SEARCH_STOP else 1.0
+        total += weight
+        if w in tw:
+            got += weight
+    return got / total if total else 0.0
+
+
+def relaxed_queries(query: str, limit: int = 4) -> list:
+    """Shorter versions of a query to try when it finds nothing close: each one leaves out a
+    single word, so one misspelled or wrong word doesn't sink the search. Longest words are
+    kept; at most `limit` versions."""
+    words = str(query or "").split()
+    if len(words) < 2:
+        return []
+    out = []
+    # Leave out the words most likely to be wrong first: short-ish, non-stopword words.
+    order = sorted(range(len(words)), key=lambda i: (words[i].lower() in _SEARCH_STOP, len(words[i])))
+    for i in order:
+        rest = [w for j, w in enumerate(words) if j != i]
+        if sum(1 for w in rest if w.lower() not in _SEARCH_STOP) == 0:
+            continue
+        q = " ".join(rest)
+        if q not in out:
+            out.append(q)
+        if len(out) >= limit:
+            break
+    return out

@@ -156,8 +156,28 @@ class TVmaze:
                     "is_streaming": _is_web_only(s),
                     "type": s.get("type") or "",
                     "image_url": _image(s),
+                    "imdb": ((s.get("externals") or {}).get("imdb") or ""),
+                    "tvdb": ((s.get("externals") or {}).get("thetvdb") or None),
                 })
         return rows
+
+    def search_loose(self, query: str, good: float = 0.75) -> list:
+        """search(), but forgiving of one wrong or misspelled word. When nothing found is a
+        close match for the whole query, it also tries the query with one word left out,
+        then puts the closest titles first."""
+        from .util import relaxed_queries, title_score
+        rows = self.search(query)
+        if not any(title_score(query, r.get("name") or "") >= good for r in rows):
+            seen = {r.get("tvmaze_id") for r in rows}
+            for q2 in relaxed_queries(query, limit=3):
+                for r in self.search(q2):
+                    if r.get("tvmaze_id") not in seen:
+                        seen.add(r.get("tvmaze_id"))
+                        rows.append(r)
+                if any(title_score(query, r.get("name") or "") >= 0.6 for r in rows):
+                    break
+            rows.sort(key=lambda r: -title_score(query, r.get("name") or ""))
+        return rows[:12]
 
     def _schedule_request(self, name, url, stale):
         """Fetch one schedule URL. Returns (list, error_or_None). Never caches a failure."""
