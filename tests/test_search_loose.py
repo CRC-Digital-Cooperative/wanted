@@ -61,7 +61,14 @@ class FakeTV(TVM.TVmaze):
         self.shows = shows
         self.queries = []
 
+    def _read_cache(self, name, ttl_hours=None):     # no disk cache in tests
+        return None, False
+
+    def _write_cache(self, name, data):
+        pass
+
     def get(self, url, timeout=40, retries=6):
+        self.timeouts = (timeout, retries)
         from urllib.parse import unquote
         q = unquote(url.split("q=", 1)[1])
         self.queries.append(q)
@@ -73,6 +80,22 @@ class FakeTV(TVM.TVmaze):
 
 def tv_client(shows):
     return FakeTV(shows)
+
+
+class SlowTVmaze(unittest.TestCase):
+    def test_search_gives_up_fast(self):
+        tv = FakeTV([dict(MAZE)])
+        tv.search("Only Murders")
+        self.assertLessEqual(tv.timeouts[0] * tv.timeouts[1], 20)
+
+    def test_search_is_cached_a_day(self):
+        tv = FakeTV([dict(MAZE)])
+        store = {}
+        tv._read_cache = lambda name, ttl=None: (store.get(name), name in store)
+        tv._write_cache = lambda name, data: store.__setitem__(name, data)
+        tv.search("Only Murders")
+        tv.search("Only Murders")
+        self.assertEqual(tv.queries, ["Only Murders"])
 
 
 class Helpers(unittest.TestCase):
