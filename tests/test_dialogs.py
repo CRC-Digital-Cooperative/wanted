@@ -42,6 +42,7 @@ class IgnoreAllTest(unittest.TestCase):
         cfg = SimpleNamespace(years=5, days=14, tmdb_country="US")
         with D.db() as conn:
             sid = conn.execute("INSERT INTO shows (title, in_plex) VALUES ('Long Show', 1)").lastrowid
+            conn.execute("INSERT INTO picks (user_id, show_id, track) VALUES (?, ?, 1)", (D.household_uid(conn), sid))
             eps = [(s, e) for s in range(1, 31) for e in range(1, 51)]          # 1500 episodes
             conn.executemany("INSERT INTO wanted (show_id, season, episode, name, airdate) VALUES (?,?,?,?,?)",
                              [(sid, s, e, "", "2020-01-01") for s, e in eps])
@@ -54,6 +55,23 @@ class IgnoreAllTest(unittest.TestCase):
         self.assertTrue(u["ok"])
         with D.db() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) c FROM wanted").fetchone()["c"], 1500)
+
+    def test_undo_skips_episodes_now_in_the_library(self):
+        cfg = SimpleNamespace(years=5, days=14, tmdb_country="US")
+        with D.db() as conn:
+            sid = conn.execute("INSERT INTO shows (title, in_plex) VALUES ('Short Show', 1)").lastrowid
+            conn.execute("INSERT INTO picks (user_id, show_id, track) VALUES (?, ?, 1)", (D.household_uid(conn), sid))
+            conn.executemany("INSERT INTO wanted (show_id, season, episode, name, airdate, q_added) VALUES (?,?,?,?,?,?)",
+                             [(sid, 1, 1, "One", "2020-01-01", 111), (sid, 1, 2, "Two", "2020-01-08", 222)])
+        res = R.add_ignores_batch(cfg, [{"show_id": sid, "season": 1, "episode": e} for e in (1, 2)])
+        with D.db() as conn:   # episode 2 was added to the library meanwhile
+            conn.execute("INSERT INTO owned (show_id, season, episode, title, airdate) VALUES (?, 1, 2, 'Two', '2020-01-08')",
+                         (sid,))
+        u = R.undo_ignores_batch(cfg, res["undo"])
+        self.assertEqual(u["restored"], 1)
+        with D.db() as conn:
+            rows = list(conn.execute("SELECT episode, q_added FROM wanted"))
+        self.assertEqual([(r["episode"], r["q_added"]) for r in rows], [(1, 111)])   # download times kept
 
 
 if __name__ == "__main__":
