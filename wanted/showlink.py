@@ -96,6 +96,16 @@ def merge_into(conn, keep_id: int, drop_id: int) -> None:
     conn.execute("DELETE FROM picks WHERE show_id=?", (drop_id,))
     for table in ("ignores", "requests", "dontcare"):
         conn.execute(f"UPDATE {table} SET show_id=? WHERE show_id=?", (keep_id, drop_id))
+    # Keep the earliest "first seen" for each missing episode, so it doesn't look new again.
+    for r in conn.execute("SELECT season, episode, first_seen FROM wanted_first WHERE show_id=?", (drop_id,)).fetchall():
+        mine = conn.execute("SELECT first_seen FROM wanted_first WHERE show_id=? AND season=? AND episode=?",
+                            (keep_id, r["season"], r["episode"])).fetchone()
+        if not mine:
+            conn.execute("INSERT INTO wanted_first (show_id, season, episode, first_seen) VALUES (?,?,?,?)",
+                         (keep_id, r["season"], r["episode"], r["first_seen"]))
+        elif (r["first_seen"] or 0) < (mine["first_seen"] or 0):
+            conn.execute("UPDATE wanted_first SET first_seen=? WHERE show_id=? AND season=? AND episode=?",
+                         (r["first_seen"], keep_id, r["season"], r["episode"]))
     for table in ("wanted", "wanted_first", "upcoming", "show_seasons", "owned"):
         conn.execute(f"DELETE FROM {table} WHERE show_id=?", (drop_id,))
     conn.execute("DELETE FROM shows WHERE id=?", (drop_id,))
@@ -130,7 +140,7 @@ def relink_orphans(conn) -> list:
 def group_ids(conn, s) -> list:
     """All rows that are the same show (e.g. one copy in each of two Plex libraries)."""
     ids = {s["id"]}
-    for k in ("tvmaze_id", "imdb_id", "tvdb_id"):
+    for k in ("tvmaze_id", "imdb_id", "tvdb_id", "tmdb_id"):
         v = s[k] if k in s.keys() else None
         if v not in (None, "", 0):
             for r in conn.execute(f"SELECT id FROM shows WHERE {k} = ?", (v,)):

@@ -218,7 +218,7 @@ def what_to_watch(cfg, viewer: dict, member_ids: list, kind: str = "", outside: 
         want = "show" if kind == "tv" else "movie"
         idx["items"] = {k: v for k, v in idx["items"].items() if k[0] == want}
         if kind == "movie":
-            nxt = []
+            nxt, still, bumped = [], [], []   # show-only sections stay hidden under Movies
     scored, metas, seeds_n = [], {}, 0
     if configured:
         api = api or T.TMDB(cfg)
@@ -243,6 +243,8 @@ def what_to_watch(cfg, viewer: dict, member_ids: list, kind: str = "", outside: 
         lists = {}
         # "Dropped it" is a mild negative: titles TMDB links to a dropped show score a little lower.
         drops = [{"kind": "tv", "tmdb_id": t, "stars": 3} for t in drop_tmdb[:5] if kind != "movie"]
+        # Similar titles too when anyone picked gave this title five stars (whatever order they come in).
+        five_star = {(sd["kind"], sd["tmdb_id"]) for sd in seeds if sd["stars"] >= 5}
         for sd in seeds + negs + drops:
             key = (sd["kind"], sd["tmdb_id"])
             if key in lists:
@@ -250,7 +252,7 @@ def what_to_watch(cfg, viewer: dict, member_ids: list, kind: str = "", outside: 
             got = []
             try:
                 got += [(x, "recommendations") for x in api.recs(sd["kind"], sd["tmdb_id"], "recommendations")]
-                if sd in seeds and sd["stars"] >= 5:
+                if key in five_star:
                     got += [(x, "similar") for x in api.recs(sd["kind"], sd["tmdb_id"], "similar")]
             except T.TMDBAuthError:
                 raise
@@ -329,8 +331,9 @@ def what_to_watch(cfg, viewer: dict, member_ids: list, kind: str = "", outside: 
         items = _mix(items, extra + stream)
         out["items"] = items
     if outside and rec_items is not None:
-        shown = {(i["kind"], i.get("tmdb_id")) for i in out["items"] if i.get("streaming")}
-        out["outside"] = [i for i in rec_items if (i["kind"], i["tmdb_id"]) not in shown][:18]
+        tv = lambda k: "tv" if k in ("tv", "show") else k   # streaming picks say "show", TMDB items "tv"
+        shown = {(tv(i["kind"]), i.get("tmdb_id")) for i in out["items"] if i.get("streaming")}
+        out["outside"] = [i for i in rec_items if (tv(i["kind"]), i["tmdb_id"]) not in shown][:18]
     return out
 
 

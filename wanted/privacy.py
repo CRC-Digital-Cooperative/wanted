@@ -9,7 +9,7 @@ def contacted_hosts(cfg) -> list:
     out = [{"host": h, "purpose": why, "active": True} for h, why in configured_hosts(cfg).items()]
     tmdb_on = bool(getattr(cfg, "tmdb_enabled", True) and (getattr(cfg, "tmdb_read_token", "") or getattr(cfg, "tmdb_api_key", "")))
     for h in ("api.tvmaze.com", "static.tvmaze.com", "api.themoviedb.org", "image.tmdb.org"):
-        active = tmdb_on if "tmdb" in h else True
+        active = tmdb_on if h in ("api.themoviedb.org", "image.tmdb.org") else True
         out.append({"host": h, "purpose": WHY[h], "active": active})
     return out
 

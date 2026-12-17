@@ -65,7 +65,8 @@ def _series_preview(cfg, members: list, show_id: int, days, start: str, end: str
     if i is None or not eps:
         raise ValueError("Nothing left to plan: everyone picked is caught up.")
     rest = eps[i:]
-    busy = [(x["start_ts"], x["start_ts"] + x["minutes"] * 60) for x in P.sessions_for(members, since=time.time())]
+    busy = [(x["start_ts"], x["start_ts"] + x["minutes"] * 60)
+            for x in P.sessions_for(members, since=time.time(), limit=None)]
     plan = P.schedule_series(rest, days, start, end, datetime.now(tz), busy=busy)
     return title, rest, plan
 
@@ -238,6 +239,8 @@ def handle_post(h, path: str, body: dict) -> bool:
         title, rest, plan = _series_preview(cfg, members, show_id, days, start, end)
         tz, now = P.tzinfo(cfg), time.time()
         finish = plan[-1]["start"] if plan else None
+        if P.planned_count(plan) < len(rest):
+            raise ValueError(f"That would take more than {len(plan)} sessions. Pick more days or a longer time.")
         out = {"ok": True, "title": title, "episodes": len(rest), "minutes": WP.total_minutes(rest),
                "sessions": [{"when": P.when_label(int(s["start"].timestamp()), tz, now), "count": len(s["episodes"]),
                              "range": WP.range_label(s["episodes"]), "length": WP.fmt_minutes(s["minutes"])} for s in plan[:60]],

@@ -550,13 +550,15 @@ def save_section(cfg, section: str, body: dict) -> dict:
         return {"ok": True, "message": "Saved."}
     if section == "import_ratings":
         on = _bool(body.get("import_ratings", getattr(cfg, "import_ratings", True)))
-        _write(cfg, {"foryou": {"import_ratings": "true" if on else "false"}})
         if not on:
             from .db import db as _db
             from . import ratings_import as RI
-            with _db() as conn:
-                RI.clear_all(conn)
+            with RI.IMPORT_LOCK:   # an import already under way waits, then sees "off"
+                _write(cfg, {"foryou": {"import_ratings": "false"}})
+                with _db() as conn:
+                    RI.clear_all(conn)
             return {"ok": True, "message": "Rating import is off. Imported ratings were removed; your own ratings in Wanted stay."}
+        _write(cfg, {"foryou": {"import_ratings": "true"}})
         return {"ok": True, "message": "Rating import is on. Ratings are read on the next Refresh (never written back)."}
     if section == "tmdb":
         value = configwrite.clean_value(body.get("value") or "")
@@ -702,6 +704,11 @@ def restart_soon(delay: float = 0.6) -> None:
         except Exception:
             pass
         argv = _restart_argv()
+        try:   # exec and os._exit skip atexit: withdraw the wanted.local announcements first
+            from . import localname
+            localname.stop()
+        except Exception:
+            pass
         if os.name == "nt":
             import subprocess
             env = dict(os.environ, WANTED_RESTARTED="1")

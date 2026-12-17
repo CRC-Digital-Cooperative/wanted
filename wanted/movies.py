@@ -156,11 +156,15 @@ def read_plex_movies(cfg, progress) -> list:
     return out
 
 
-def refresh_movies(cfg, progress=None) -> dict:
-    """Read Plex movie libraries and rebuild collection gaps from TMDB."""
+def refresh_movies(cfg, progress=None, _have_lock: bool = False) -> dict:
+    """Read Plex movie libraries and rebuild collection gaps from TMDB.
+
+    _have_lock: the caller already holds LOCK (start_refresh claims it before saying "started")."""
     if not T.configured(cfg):
+        if _have_lock:
+            LOCK.release()
         return {"skipped": "no_key"}
-    if not LOCK.acquire(blocking=False):
+    if not _have_lock and not LOCK.acquire(blocking=False):
         return {"skipped": "running"}
 
     def prog(msg, current=None, total=None):
@@ -200,6 +204,14 @@ def refresh_movies(cfg, progress=None) -> dict:
                   m["added_at"], m["thumb"], m.get("view_count"), m.get("last_viewed_at"),
                   m.get("content_rating") or "", m.get("duration"), json.dumps(m.get("genres") or [])) for m in owned],
             )
+            # Keep collection ownership in step with this inventory right away, so a TMDB
+            # failure later in the refresh can't leave a movie you now have listed as missing.
+            conn.execute(
+                "UPDATE movie_parts SET owned = CASE WHEN tmdb_id IN (SELECT tmdb_id FROM movies_owned "
+                "WHERE tmdb_id IS NOT NULL) THEN 1 ELSE 0 END")
+            conn.execute("UPDATE movie_parts SET released = 1 WHERE owned = 1")
+            from . import foryou as FY
+            FY.migrate_movie_refs(conn)
         try:
             from . import ratings_import as RI
             RI.import_plex_movies(cfg, owned)
@@ -210,16 +222,31 @@ def refresh_movies(cfg, progress=None) -> dict:
         done = [0]
         coll_of = {}
 
+        with db() as conn:   # last good answers, used when TMDB can't be read this time
+            prev_coll_of = {r["tmdb_id"]: r["collection_id"] for r in conn.execute(
+                "SELECT tmdb_id, collection_id FROM movie_parts")}
+            prev_colls = {}
+            for r in conn.execute("SELECT * FROM movie_collections"):
+                prev_colls[r["id"]] = {"name": r["name"], "poster_path": r["poster_path"], "parts": []}
+            for r in conn.execute("SELECT * FROM movie_parts"):
+                if r["collection_id"] in prev_colls:
+                    prev_colls[r["collection_id"]]["parts"].append(
+                        {"id": r["tmdb_id"], "title": r["title"], "release_date": r["release_date"] or "",
+                         "_prev": dict(r)})
+
         def look(tid):
+            failed = False
             try:
                 d = api.movie(tid)
             except T.TMDBAuthError:
                 raise
             except Exception:
-                d = None
+                d, failed = None, True
             done[0] += 1
             if done[0] % 25 == 0 or done[0] == len(owned_ids):
                 prog(f"Checking movie collections on TMDB ({done[0]}/{len(owned_ids)})…", done[0], len(owned_ids))
+            if failed:
+                return tid, prev_coll_of.get(tid)   # couldn't ask: keep the collection it was in
             c = (d or {}).get("belongs_to_collection")
             return tid, (c or {}).get("id") if isinstance(c, dict) else None
 
@@ -237,7 +264,7 @@ def refresh_movies(cfg, progress=None) -> dict:
             except T.TMDBAuthError:
                 raise
             except Exception:
-                c = None
+                c = prev_colls.get(cid)   # couldn't read it: keep what we had
             if c and c.get("parts"):
                 colls[cid] = c
         owned_set = set(owned_ids)
@@ -275,11 +302,12 @@ def refresh_movies(cfg, progress=None) -> dict:
                 if not tid:
                     continue
                 d = details.get(tid) or {}
+                old = p.get("_prev") or {}
                 rd = d.get("release_date") or p.get("release_date") or ""
-                status = d.get("status") or ("Released" if tid in owned_set else "")
+                status = d.get("status") or old.get("status") or ("Released" if tid in owned_set else "")
                 is_owned = tid in owned_set
-                released = 1 if (is_owned or is_released(rd, status, today)) else 0
-                rtype = classify(d, getattr(cfg, "tmdb_country", "US")) if d else ""
+                released = 1 if (is_owned or is_released(rd, status, today) or (not d and old.get("released"))) else 0
+                rtype = classify(d, getattr(cfg, "tmdb_country", "US")) if d else (old.get("release_type") or "")
                 year = int(rd[:4]) if rd[:4].isdigit() else None
                 rows.append((cid, tid, d.get("title") or p.get("title") or "", year, rd, status, rtype,
                              released, 1 if is_owned else 0))
@@ -318,9 +346,14 @@ def refresh_movies(cfg, progress=None) -> dict:
 
 
 def start_refresh(cfg) -> bool:
-    if STATE.running:
+    """Start a movie refresh in the background. False (nothing started) if one is already running."""
+    if STATE.running or not LOCK.acquire(blocking=False):
         return False
-    threading.Thread(target=refresh_movies, args=(cfg,), daemon=True).start()
+    try:
+        threading.Thread(target=refresh_movies, args=(cfg,), kwargs={"_have_lock": True}, daemon=True).start()
+    except BaseException:
+        LOCK.release()
+        raise
     return True
 
 
@@ -562,6 +595,12 @@ def list_requests(user: dict) -> list:
         return [request_public(conn, r) for r in rows]
 
 
+def _still_requests_pick(conn, tid) -> bool:
+    """True while the movie's pick is still the Track the request set (not changed by hand since)."""
+    cur = conn.execute("SELECT state FROM movie_picks WHERE tmdb_id = ?", (tid,)).fetchone()
+    return bool(cur and cur["state"] == "track")
+
+
 def decide(req_id: int, action: str, admin: dict) -> dict:
     with db() as conn:
         r = conn.execute("SELECT * FROM movie_requests WHERE id = ?", (int(req_id),)).fetchone()
@@ -576,7 +615,7 @@ def decide(req_id: int, action: str, admin: dict) -> dict:
             _set_pick_conn(conn, tid, "track", title, year, admin.get("name", ""))
         elif action in ("untrack", "decline"):
             new = "untracked" if action == "untrack" else "declined"
-            if r["status"] in ("added", "approved"):
+            if r["status"] in ("added", "approved") and _still_requests_pick(conn, tid):
                 _set_pick_conn(conn, tid, r["prev_state"] or "", title, year, admin.get("name", ""))
             conn.execute("UPDATE movie_requests SET status=?, decided_by=?, decided_at=?, seen=1 WHERE id=?",
                          (new, admin["id"], now, r["id"]))
@@ -586,7 +625,7 @@ def decide(req_id: int, action: str, admin: dict) -> dict:
                              (now, r["id"]))
                 _set_pick_conn(conn, tid, "track", title, year, admin.get("name", ""))
             else:
-                if r["status"] == "approved":
+                if r["status"] == "approved" and _still_requests_pick(conn, tid):
                     _set_pick_conn(conn, tid, r["prev_state"] or "", title, year, admin.get("name", ""))
                 conn.execute("UPDATE movie_requests SET status='pending', decided_by=NULL, decided_at=NULL WHERE id=?",
                              (r["id"],))

@@ -251,7 +251,12 @@ class TVmaze:
         name = f"schedule-web-{country}-{iso}"
         data, fresh = self._read_cache(name, ttl_hours=6)
         if not force and fresh and isinstance(data, list):
-            return data, None
+            if data:
+                return data, None
+            # A fresh but empty country list: use the fresh worldwide list, as the first call did.
+            any_rows, any_fresh = self._read_cache(f"schedule-web-any-{iso}", ttl_hours=6)
+            if any_fresh and isinstance(any_rows, list):
+                return any_rows, None
         url = (
             "https://api.tvmaze.com/schedule/web?date="
             + urllib.parse.quote(iso)

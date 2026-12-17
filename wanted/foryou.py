@@ -70,6 +70,29 @@ def _canon_ref(kind: str, ref: str) -> str:
     return ref
 
 
+def migrate_movie_refs(conn) -> int:
+    """Ratings and skips saved as "rk:<Plex key>" move to the TMDB id once the movie has one,
+    so the same movie isn't offered again or rated twice. If both exist, the newer rating wins."""
+    moved = 0
+    pairs = conn.execute(
+        "SELECT rating_key, tmdb_id FROM movies_owned WHERE tmdb_id IS NOT NULL AND rating_key IS NOT NULL").fetchall()
+    for p in pairs:
+        old, new = f"rk:{p['rating_key']}", str(int(p["tmdb_id"]))
+        for r in conn.execute("SELECT * FROM ratings WHERE kind='movie' AND ref=?", (old,)).fetchall():
+            cur = conn.execute("SELECT rated_at FROM ratings WHERE user_id=? AND kind='movie' AND ref=?",
+                               (r["user_id"], new)).fetchone()
+            if not cur or float(cur["rated_at"] or 0) < float(r["rated_at"] or 0):
+                conn.execute("DELETE FROM ratings WHERE user_id=? AND kind='movie' AND ref=?", (r["user_id"], new))
+                conn.execute("UPDATE ratings SET ref=?, tmdb_id=? WHERE user_id=? AND kind='movie' AND ref=?",
+                             (new, int(new), r["user_id"], old))
+            else:
+                conn.execute("DELETE FROM ratings WHERE user_id=? AND kind='movie' AND ref=?", (r["user_id"], old))
+            moved += 1
+        conn.execute("UPDATE OR IGNORE rate_skips SET ref=? WHERE kind='movie' AND ref=?", (new, old))
+        conn.execute("DELETE FROM rate_skips WHERE kind='movie' AND ref=?", (old,))
+    return moved
+
+
 def set_rating(user_id: int, kind: str, ref, stars: int) -> dict:
     ref = _canon_ref(kind, _clean_ref(kind, ref))
     try:
@@ -433,6 +456,8 @@ def recommendations(cfg, viewer: dict, member_ids: list, kind: str = "", api=Non
         sets = owned_sets(conn)
         hidden = hidden_sets(conn)
         dc_titles = dontcare_titles(conn)
+    # Similar titles too when anyone picked gave this title five stars (whatever order they come in).
+    five_star = {(sd["kind"], sd["tmdb_id"]) for sd in seeds if sd["stars"] >= 5}
     lists, calls_before = {}, api.calls
     for sd in seeds + negs:
         key = (sd["kind"], sd["tmdb_id"])
@@ -441,7 +466,7 @@ def recommendations(cfg, viewer: dict, member_ids: list, kind: str = "", api=Non
         got = []
         try:
             got += [(x, "recommendations") for x in api.recs(sd["kind"], sd["tmdb_id"], "recommendations")]
-            if sd in seeds and sd["stars"] >= 5:
+            if key in five_star:
                 got += [(x, "similar") for x in api.recs(sd["kind"], sd["tmdb_id"], "similar")]
         except T.TMDBAuthError:
             raise
