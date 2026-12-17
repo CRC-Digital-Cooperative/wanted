@@ -296,25 +296,26 @@ def start_scheduler(cfg, tv, poll_seconds: float = 15.0):
         raw, hm, tz_name, tz, named, interval, abbrev = current
         last_slot_done = None
         last_done = last_refresh_dt(tz)
+        start = now_in_tz(tz)   # one clock reading for every startup decision
         if not _media_ready(cfg):
             log_info("The media server isn't set up yet; automatic refresh waits until it is set in Settings.")
             if hm:
-                last_slot_done = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])[0]
-        elif should_catch_up(hm, tz, last_done=last_done):
-            last_s, _ = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])
+                last_slot_done = last_and_next_slot(start, hm[0], hm[1])[0]
+        elif should_catch_up(hm, tz, now=start, last_done=last_done):
+            last_s, _ = last_and_next_slot(start, hm[0], hm[1])
             log_info(
                 "Catch-up refresh: the last refresh was before the %s slot.",
                 format_when(last_s, abbrev),
             )
             if _run_refresh(cfg, tv, "catch-up"):
                 last_slot_done = last_s
-        elif hm and last_done and daily_already_done(hm, tz, last_done=last_done):
-            last_s, _ = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])
+        elif hm and last_done and daily_already_done(hm, tz, now=start, last_done=last_done):
+            last_s, _ = last_and_next_slot(start, hm[0], hm[1])
             last_slot_done = last_s
         elif hm:
             # Catch-up was skipped on purpose (the next daily run is close): don't let the
             # first tick run the missed slot early. The upcoming slot still runs.
-            last_slot_done = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])[0]
+            last_slot_done = last_and_next_slot(start, hm[0], hm[1])[0]
 
         while True:
             time.sleep(max(1.0, float(poll_seconds)))

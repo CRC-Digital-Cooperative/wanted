@@ -151,4 +151,15 @@ def group_ids(conn, s) -> list:
 def owned_rows_for(conn, s) -> list:
     ids = group_ids(conn, s)
     q = ",".join("?" * len(ids))
-    return conn.execute(f"SELECT * FROM owned WHERE show_id IN ({q})", ids).fetchall()
+    rows = conn.execute(f"SELECT * FROM owned WHERE show_id IN ({q})", ids).fetchall()
+    # The same episode in two libraries is one episode: keep one copy, so the spare can't be
+    # matched by date to a different episode that neither library has.
+    out, seen = [], set()
+    for r in rows:
+        k = (r["season"], r["episode"])
+        if r["season"] not in (None, 0) and r["episode"] is not None:
+            if k in seen:
+                continue
+            seen.add(k)
+        out.append(r)
+    return out

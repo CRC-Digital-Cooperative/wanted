@@ -90,6 +90,17 @@ def migrate_movie_refs(conn) -> int:
             moved += 1
         conn.execute("UPDATE OR IGNORE rate_skips SET ref=? WHERE kind='movie' AND ref=?", (new, old))
         conn.execute("DELETE FROM rate_skips WHERE kind='movie' AND ref=?", (old,))
+        # Imported ratings move too, so an app rating and its imported fallback keep the same ref
+        # (otherwise the movie shows twice). If both refs were imported, the newer import wins.
+        for r in conn.execute("SELECT * FROM imported_ratings WHERE kind='movie' AND ref=?", (old,)).fetchall():
+            cur = conn.execute("SELECT imported_at FROM imported_ratings WHERE user_id=? AND kind='movie' AND ref=?",
+                               (r["user_id"], new)).fetchone()
+            if not cur or float(cur["imported_at"] or 0) < float(r["imported_at"] or 0):
+                conn.execute("DELETE FROM imported_ratings WHERE user_id=? AND kind='movie' AND ref=?", (r["user_id"], new))
+                conn.execute("UPDATE imported_ratings SET ref=?, tmdb_id=? WHERE user_id=? AND kind='movie' AND ref=?",
+                             (new, int(new), r["user_id"], old))
+            else:
+                conn.execute("DELETE FROM imported_ratings WHERE user_id=? AND kind='movie' AND ref=?", (r["user_id"], old))
     return moved
 
 
@@ -562,6 +573,9 @@ def track(cfg, tv, user: dict, kind: str, tmdb_id: int) -> dict:
         raise ValueError("Reload For You and try again.")
     admin = user.get("role") == "admin"
     if kind == "tv":
+        if not T.configured(cfg):
+            # TMDB is turned off: don't contact it (Privacy lists it as inactive).
+            raise ValueError("TMDB is turned off in Settings, so this show can’t be looked up. Add it from Shows instead.")
         api = T.TMDB(cfg)
         ext = api.tv_external_ids(tmdb_id) or {}
         data = tv.lookup(ext.get("imdb_id"), ext.get("tvdb_id")) if tv else None

@@ -52,9 +52,16 @@ def apply_updates(text: str, updates: dict) -> str:
         out[idx + 1:idx + 1] = add
         pending[sec] = {}
 
+    key_indent = None  # indent of the last key line in this section (deeper lines continue its value)
     for line in lines:
-        m = SECTION_RE.match(line)
+        indent = len(line) - len(line.lstrip())
+        # Like ConfigParser: a header may be indented, unless it's deeper than the key above it
+        # (then it's part of that key's value).
+        m = SECTION_RE.match(line.strip())
+        if m and key_indent is not None and indent > key_indent:
+            m = None
         if m:
+            key_indent = None
             flush_section(cur)
             cur = m.group(1).strip().lower()
             skip_cont = False
@@ -66,7 +73,9 @@ def apply_updates(text: str, updates: dict) -> str:
             if line[:1] in (" ", "\t") and line.strip():
                 continue
             skip_cont = False
-        km = KEY_RE.match(line)
+        km = KEY_RE.match(line.strip()) if not (key_indent is not None and indent > key_indent) else None
+        if km:
+            key_indent = indent
         if cur in pending and km and km.group(1).lower() in pending[cur]:
             k, v = pending[cur].pop(km.group(1).lower())
             out.append(_render(km.group(1), v))

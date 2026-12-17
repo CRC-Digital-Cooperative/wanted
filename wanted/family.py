@@ -122,6 +122,7 @@ def add_person(name: str, pin: str = "", role: str = "member") -> dict:
     if pin and not valid_pin(pin, required=False):
         raise ValueError("PIN must be 4 to 6 digits, or left blank.")
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the name check and the new ID are decided together
         exists = conn.execute(
             "SELECT id FROM users WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone()
@@ -629,11 +630,14 @@ def approve_request(req_id: int, admin_id: int, cfg, tv) -> dict:
             raise ValueError("That request has no TVmaze show attached.")
         tid = int(row["tvmaze_id"])
         prev = _household_track(conn, tid)
-        # Tracking clears a "Don't care" mark; remember it so Undo can put it back.
-        dc = [dict(r) for r in conn.execute("SELECT * FROM dontcare WHERE tvmaze_id = ? OR key = ?", (tid, f"t:{tid}"))]
+        # Tracking clears "Don't care" marks (by TVmaze ID or by the local show it matches);
+        # compare before and after so Undo can put back exactly what was cleared.
+        before = {r["key"]: dict(r) for r in conn.execute("SELECT * FROM dontcare")}
     show_id = R.add_tvmaze_show(cfg, tv, tid, household_uid(), track=True)
     now = now_local_str()
     with db() as conn:
+        after = {r["key"] for r in conn.execute("SELECT key FROM dontcare")}
+        dc = [v for k, v in before.items() if k not in after]
         if dc and not prev:
             meta_set(conn, f"req_dontcare:{tid}:{now}", json.dumps(dc))
         conn.execute(
@@ -693,6 +697,11 @@ def undo_request(req_id: int, cfg=None, tv=None) -> dict:
         R.set_track(cfg, tv, int(show_id), False, household_uid())
         if dc_rows:
             with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pick = conn.execute("SELECT track FROM picks WHERE user_id = ? AND show_id = ?",
+                                    (household_uid(conn), int(show_id))).fetchone()
+                if pick and pick["track"]:
+                    dc_rows = []   # someone tracked it again in the meantime: their choice wins
                 for d in dc_rows:
                     cols = [c for c in ("key", "tvmaze_id", "show_id", "title", "network", "is_streaming", "created_at") if c in d]
                     conn.execute(f"INSERT OR REPLACE INTO dontcare ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

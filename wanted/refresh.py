@@ -286,9 +286,16 @@ def compute_wanted(conn, cfg, tv, qbit_hits, progress):
         done_tids.add(int(tid))
         eps, eps_ok = _eps_checked(tv, tid)
         if not eps_ok:
-            # TVmaze couldn't be read: keep this show's list as it was rather than emptying it.
-            for k, row in prev.items():
-                if k[0] == s["id"] and not ignored(ignores, s, k[1], k[2]):
+            # TVmaze couldn't be read: keep this show's list as it was rather than emptying it,
+            # minus anything the library read just now says is owned.
+            mine = [(k, row) for k, row in prev.items() if k[0] == s["id"] and not ignored(ignores, s, k[1], k[2])]
+            owned = [{"parentIndex": r["season"], "index": r["episode"], "title": r["title"],
+                      "originallyAvailableAt": r["airdate"]} for r in showlink.owned_rows_for(conn, s)]
+            still = {(int(e["season"]), int(e["number"])) for e in find_missing(
+                [{"season": k[1], "number": k[2], "name": row.get("name"), "airdate": row.get("airdate") or ""}
+                 for k, row in mine], owned)}
+            for k, row in mine:
+                if (int(k[1]), int(k[2])) in still:
                     cols = list(row)
                     conn.execute(f"INSERT OR REPLACE INTO wanted ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                                  [row[c] for c in cols])
@@ -599,7 +606,17 @@ def recent_payload(conn, days: int = 7, today=None) -> list:
     return out
 
 
+_EXPORT_LOCK = threading.RLock()
+
+
 def write_exports(conn, cfg):
+    """Rewrite the export files. One at a time, reading the data inside the lock, so an older
+    render can never finish last and replace newer output."""
+    with _EXPORT_LOCK:
+        return _write_exports(conn, cfg)
+
+
+def _write_exports(conn, cfg):
     wanted_rows = wanted_payload(conn)
     lines = [
         "Wanted — missing aired episodes for tracked shows",
@@ -980,11 +997,14 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
         if cfg.downloads_active() if hasattr(cfg, "downloads_active") else (not cfg.no_qbit and cfg.qbit_enabled):
             from . import downloaders
             progress(f"Reading downloads from {downloaders.label(cfg)}…")
-            items = downloaders.list_items(cfg)
-            with db() as conn:
-                shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
-            files = {(it.get("hash") or ""): it.get("_files") for it in items if it.get("_files")}
-            qbit_hits = qbit.build_hits(items, shows, files)
+            items, read_ok = downloaders.list_items_checked(cfg)
+            if read_ok:
+                with db() as conn:
+                    shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
+                files = {(it.get("hash") or ""): it.get("_files") for it in items if it.get("_files")}
+                qbit_hits = qbit.build_hits(items, shows, files)
+            else:
+                qbit_hits = None   # couldn't read the client: keep each episode's last known status
 
         with db() as conn:
             n_eps = compute_wanted(conn, cfg, tv, qbit_hits, progress)
@@ -1242,7 +1262,8 @@ def undo_ignores_batch(cfg, token: str) -> dict:
             conn.execute(f"DELETE FROM ignores WHERE id IN ({q})", snap["ids"])
             hid = household_uid(conn)
             ignores = list(conn.execute("SELECT * FROM ignores"))
-            owned_cache = {}
+            # Which saved rows may come back (still tracked, not covered by another ignore), per show.
+            by_show = {}
             for r in snap["rows"]:
                 show = conn.execute("SELECT * FROM shows WHERE id=?", (r["show_id"],)).fetchone()
                 if not show:
@@ -1250,23 +1271,33 @@ def undo_ignores_batch(cfg, token: str) -> dict:
                 pick = conn.execute("SELECT track FROM picks WHERE user_id=? AND show_id=?", (hid, show["id"])).fetchone()
                 if not pick or not pick["track"] or ignored(ignores, show, r["season"], r["episode"]):
                     continue   # no longer tracked, or another ignore still covers it
-                if show["id"] not in owned_cache:
-                    owned_cache[show["id"]] = [{"parentIndex": o["season"], "index": o["episode"], "title": o["title"],
-                                                "originallyAvailableAt": o["airdate"]}
-                                               for o in showlink.owned_rows_for(conn, show)]
-                ep = {"season": int(r["season"]), "number": int(r["episode"]), "name": r.get("name"),
-                      "airdate": r.get("airdate") or ""}
-                if not find_missing([ep], owned_cache[show["id"]]):
-                    continue   # it's in the library now
-                conn.execute(
-                    """INSERT OR REPLACE INTO wanted (show_id, season, episode, name, airdate, downloaded, torrent_name,
-                       qstate, qprogress, q_added, q_completed, q_activity)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (r["show_id"], r["season"], r["episode"], r.get("name"), r.get("airdate"),
-                     r.get("downloaded") or 0, r.get("torrent_name"), r.get("qstate") or "", r.get("qprogress") or 0,
-                     r.get("q_added") or 0, r.get("q_completed") or 0, r.get("q_activity") or 0),
-                )
-                restored += 1
+                by_show.setdefault(show["id"], (show, []))[1].append(r)
+            for sid, (show, rows) in by_show.items():
+                owned = [{"parentIndex": o["season"], "index": o["episode"], "title": o["title"],
+                          "originallyAvailableAt": o["airdate"]} for o in showlink.owned_rows_for(conn, show)]
+                # Match all of this show's candidates against the library together (plus the episodes
+                # already in Need to find), so one file can't count for two episodes that share a date.
+                eps, seen = [], set()
+                cur = [dict(w) for w in conn.execute("SELECT season, episode, name, airdate FROM wanted WHERE show_id=?", (sid,))]
+                for r in list(rows) + cur:
+                    k = (int(r["season"]), int(r["episode"]))
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    eps.append({"season": k[0], "number": k[1], "name": r.get("name"), "airdate": r.get("airdate") or ""})
+                still = {(int(e["season"]), int(e["number"])) for e in find_missing(eps, owned)}
+                for r in rows:
+                    if (int(r["season"]), int(r["episode"])) not in still:
+                        continue   # it's in the library now
+                    conn.execute(
+                        """INSERT OR REPLACE INTO wanted (show_id, season, episode, name, airdate, downloaded, torrent_name,
+                           qstate, qprogress, q_added, q_completed, q_activity)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (r["show_id"], r["season"], r["episode"], r.get("name"), r.get("airdate"),
+                         r.get("downloaded") or 0, r.get("torrent_name"), r.get("qstate") or "", r.get("qprogress") or 0,
+                         r.get("q_added") or 0, r.get("q_completed") or 0, r.get("q_activity") or 0),
+                    )
+                    restored += 1
             write_exports(conn, cfg)
     except BaseException:
         with _IGNORE_LOCK:

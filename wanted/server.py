@@ -777,9 +777,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(parts) != 6:
                 raise ApiError("not_found", 404)
             req = M.decide(_int(parts[4]), parts[5], user)
-            with db() as conn:   # a decision can track or untrack the movie: keep wanted.txt in step
-                R.write_exports(conn, cfg)
-            self.send_json({"ok": True, "request": req, "pending": F.badge_count(cfg.auto_track_requests)})
+            out = {"ok": True, "request": req, "pending": F.badge_count(cfg.auto_track_requests)}
+            try:
+                with db() as conn:   # a decision can track or untrack the movie: keep wanted.txt in step
+                    R.write_exports(conn, cfg)
+            except Exception as e:
+                # The decision is saved either way; only the export files are behind.
+                from .logutil import log_warning
+                log_warning(f"Couldn't update the export files after a movie request decision ({type(e).__name__}).")
+                out["warning"] = "Saved, but the wanted.txt export couldn’t be updated. It catches up on the next refresh."
+            self.send_json(out)
             return
 
         if path.startswith("/api/movies/") and path.endswith("/pick"):

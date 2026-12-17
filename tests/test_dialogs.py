@@ -73,6 +73,23 @@ class IgnoreAllTest(unittest.TestCase):
             rows = list(conn.execute("SELECT episode, q_added FROM wanted"))
         self.assertEqual([(r["episode"], r["q_added"]) for r in rows], [(1, 111)])   # download times kept
 
+    def test_undo_with_shared_airdate(self):
+        # Two episodes aired the same day; only episode 2 reached the library. Episode 1 must come back.
+        cfg = SimpleNamespace(years=5, days=14, tmdb_country="US")
+        with D.db() as conn:
+            sid = conn.execute("INSERT INTO shows (title, in_plex) VALUES ('Double Bill', 1)").lastrowid
+            conn.execute("INSERT INTO picks (user_id, show_id, track) VALUES (?, ?, 1)", (D.household_uid(conn), sid))
+            conn.executemany("INSERT INTO wanted (show_id, season, episode, name, airdate) VALUES (?,?,?,?,?)",
+                             [(sid, 1, 1, "One", "2020-01-01"), (sid, 1, 2, "Two", "2020-01-01")])
+        res = R.add_ignores_batch(cfg, [{"show_id": sid, "season": 1, "episode": e} for e in (1, 2)])
+        with D.db() as conn:
+            conn.execute("INSERT INTO owned (show_id, season, episode, title, airdate) VALUES (?, 1, 2, 'Two', '2020-01-01')",
+                         (sid,))
+        u = R.undo_ignores_batch(cfg, res["undo"])
+        self.assertEqual(u["restored"], 1)
+        with D.db() as conn:
+            self.assertEqual([r["episode"] for r in conn.execute("SELECT episode FROM wanted")], [1])
+
 
 if __name__ == "__main__":
     unittest.main()

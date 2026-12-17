@@ -84,16 +84,18 @@ def _thumb(item: dict) -> str:
 def paginate(cfg, params: dict, delay: float = 0.05, strict: bool = False) -> list:
     """Every item, page by page. strict: raise JellyfinError if a page is missing, instead of
     returning a partial list that looks complete."""
-    items, start = [], 0
+    items, start, known_total = [], 0, 0
     while True:
         p = dict(params, StartIndex=start, Limit=PAGE)
         data = jf_get(cfg, "/Items", p)
-        if strict and not isinstance(data, dict):
+        if strict and not (isinstance(data, dict) and isinstance(data.get("Items"), list)):
             raise JellyfinError("Jellyfin didn’t return the whole list.")
         data = data or {}
         batch = data.get("Items") or [] if isinstance(data, dict) else []
         total = data.get("TotalRecordCount") if isinstance(data, dict) else None
-        if strict and not batch and total is not None and start < int(total):
+        if total is not None:
+            known_total = int(total)   # remembered, so a later page that drops it still can't end early
+        if strict and not batch and start < known_total:
             raise JellyfinError("Jellyfin didn’t return the whole list.")
         items.extend(batch)
         start += len(batch)

@@ -106,8 +106,14 @@ def login_ok(status: int, text: str) -> bool:
 
 
 def list_torrents(cfg) -> list:
+    return list_torrents_checked(cfg)[0]
+
+
+def list_torrents_checked(cfg):
+    """(items, ok). ok False means qBittorrent couldn't be read, which is not the same as "no torrents":
+    the refresh then keeps each episode's last known download status."""
     if getattr(cfg, "no_qbit", False) or not getattr(cfg, "qbit_enabled", True):
-        return []
+        return [], True
     jar = http.cookiejar.CookieJar()
     opener = build_opener(cfg, cookie_jar=jar)
     login_url = cfg.qbit_url + "/api/v2/auth/login"
@@ -119,12 +125,12 @@ def list_torrents(cfg) -> list:
     try:
         with opener.open(req, timeout=20) as resp:
             if not login_ok(resp.status, resp.read().decode(errors="replace")):
-                return []
+                return [], False
     except BlockedHost as e:
         log_warning(f"qBittorrent: {e}")
-        return []
+        return [], False
     except (urllib.error.URLError, OSError, ValueError):
-        return []
+        return [], False
     info_url = cfg.qbit_url + "/api/v2/torrents/info"     # read-only GET; no filter so stalled ones are seen
     req = urllib.request.Request(info_url, headers={"User-Agent": UA})
     try:
@@ -133,9 +139,9 @@ def list_torrents(cfg) -> list:
             items = data if isinstance(data, list) else []
     except BlockedHost as e:
         log_warning(f"qBittorrent: {e}")
-        return []
+        return [], False
     except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
-        return []
+        return [], False
     try:
         files = fetch_file_lists(cfg, items, opener)
         for it in items:
@@ -144,7 +150,7 @@ def list_torrents(cfg) -> list:
                 it["_files"] = files[h]
     except Exception:
         pass
-    return items
+    return items, True
 
 
 def check_app(cfg, timeout: int = 8):
@@ -391,11 +397,15 @@ def fetch_file_lists(cfg, items: list, opener=None, cache_path=None) -> dict:
             continue
         ent = cache.get(h)
         # Entries are tied to this qBittorrent and re-checked weekly (files can be renamed).
-        if (isinstance(ent, dict) and ent.get("src") == src and isinstance(ent.get("names"), list)
-                and now - float(ent.get("t") or 0) < FILE_CACHE_DAYS * 86400):
+        same_src = isinstance(ent, dict) and ent.get("src") == src and isinstance(ent.get("names"), list)
+        if same_src and now - float(ent.get("t") or 0) < FILE_CACHE_DAYS * 86400:
             out[h] = ent["names"]
             continue
+        # An expired entry from this same qBittorrent is still better than guessing from the pack name.
+        stale = ent["names"] if same_src else None
         if opener is None:
+            if stale is not None:
+                out[h] = stale
             continue
         req = urllib.request.Request(cfg.qbit_url + "/api/v2/torrents/files?hash=" + urllib.parse.quote(h),
                                      headers={"User-Agent": UA})
@@ -403,6 +413,8 @@ def fetch_file_lists(cfg, items: list, opener=None, cache_path=None) -> dict:
             with opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode())
         except (urllib.error.URLError, OSError, ValueError):
+            if stale is not None:
+                out[h] = stale   # keep the last known file list rather than treating the pack as complete
             continue
         names = [d.get("name") for d in data if isinstance(d, dict) and d.get("name")] if isinstance(data, list) else []
         out[h] = names

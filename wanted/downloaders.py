@@ -380,18 +380,23 @@ _CHECK = {"transmission": transmission_check, "deluge": deluge_check, "sabnzbd":
 
 def list_items(cfg) -> list:
     """All items from the configured client in qBittorrent's shape; [] when off or unreachable."""
+    return list_items_checked(cfg)[0]
+
+
+def list_items_checked(cfg):
+    """(items, ok): ok False when the client couldn't be read (not the same as an empty list)."""
     if not cfg.downloads_active():
-        return []
+        return [], True
     client = cfg.download_client
     if client == "qbittorrent":
         from . import qbit
-        return qbit.list_torrents(cfg)
+        return qbit.list_torrents_checked(cfg)
     try:
-        return _ITEMS[client](cfg)
+        return _ITEMS[client](cfg), True
     except Exception:
         from .logutil import log_warning
         log_warning("Could not read %s status; the rest of the refresh still ran.", label(cfg))
-        return []
+        return [], False
 
 
 def check(cfg, timeout: int = 8):

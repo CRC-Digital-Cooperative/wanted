@@ -316,7 +316,9 @@ def add_title(cfg, tv, api, kind: str, user_id: int, tmdb_id=None, tvmaze_id=Non
         if row and (has_eps or kind != "show" or not tvmaze_id or tv is None):
             return row["id"]
         if row:
-            # Added before while TVmaze was down: try loading its episodes again now.
+            # Added before while TVmaze was down: try loading its episodes again now, and keep the
+            # TVmaze ID found this time so later refreshes include the title.
+            conn.execute("UPDATE my_titles SET tvmaze_id = ? WHERE id = ? AND tvmaze_id IS NULL", (tvmaze_id, mid))
             conn.commit()
             store_episodes(tv, mid, tvmaze_id)
             return mid
@@ -380,13 +382,18 @@ def mark(user_ids: list, mid: int, season: int, episode: int, watched: bool = Tr
         if not conn.execute("SELECT 1 FROM my_titles WHERE id = ?", (int(mid),)).fetchone():
             raise ValueError("That title isn’t in My shows.")
         keys = [(season, episode)]
-        if season > 0 or episode > 0:
+        if (season > 0 or episode > 0) and watched:
             # Only episodes that exist and have aired (the same rule My list uses).
             aired = {(e["season"], e["episode"]) for e in episode_map(conn, now).get(-int(mid), [])}
             if (season, episode) not in aired:
                 raise ValueError("That episode hasn’t aired yet (or isn’t in this show).")
             if through:
                 keys = sorted(k for k in aired if k <= (season, episode))
+        elif (season > 0 or episode > 0) and through:
+            # Unmarking always works on what's already marked, even if an airdate has since moved.
+            keys = sorted({(r["season"], r["episode"]) for r in conn.execute(
+                "SELECT season, episode FROM my_watched WHERE my_id = ?", (int(mid),))
+                if (r["season"], r["episode"]) <= (season, episode)})
         n = 0
         for u in {int(x) for x in user_ids}:
             for s, e in keys:

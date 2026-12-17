@@ -1651,7 +1651,7 @@
           <p class="hint">Subscribe once and your phone’s own calendar reminds you, even when Wanted is closed. The link is private to you — don’t share it.</p>
           <div class="set-actions"><a class="btn btn-primary" href="${esc(webcal)}">Subscribe in Calendar</a><a class="btn" href="/api/planner.ics?members=${membersQS(members)}" download="wanted-plan.ics">Download .ics</a><button class="btn" type="button" id="pl-copyfeed">Copy link</button></div>
           <details><summary>Calendar link and help</summary><p class="feed-url"><code>${esc(feed)}</code></p>
-            <p class="hint">iPhone: tap Subscribe, or Settings → Calendar → Accounts → Add Account → Other → Add Subscribed Calendar and paste the link. Android: Google Calendar can’t reach a link on your home network, so install a sync app such as ICSx⁵ (free), add a subscription and paste the link. Or use Download .ics for a one-time copy that doesn’t update. Your phone must be able to reach Wanted (same Wi-Fi or Tailscale).</p>
+            <p class="hint">iPhone: tap Subscribe, or Settings → Calendar → Accounts → Add Account → Other → Add Subscribed Calendar and paste the link. Android: Google Calendar can’t reach a link on your home network, so install a sync app such as ICSx⁵ (free on F-Droid, paid on the Play Store), add a subscription and paste the link. Or use Download .ics for a one-time copy that doesn’t update. Your phone must be able to reach Wanted (same Wi-Fi or Tailscale).</p>
             <button class="btn small" type="button" id="pl-resetfeed">Make a new private link</button></details></div>
         ${stillHtml(d.still_watching, d.still_more, true)}
         ${d.bumped && d.bumped.length ? `<h2 class="wtw-sec">What got bumped</h2>${bumpedHtml(d.bumped).replace("<details", "<details open")}` : ""}
@@ -1661,10 +1661,10 @@
         m = m.includes(id) ? m.filter(x => x !== id) : m.concat([id]); if (!m.length) return;
         wtw.members = m; try { localStorage.setItem("wtwMembers", JSON.stringify(m)); } catch (e) {} loadPlanner();
       }));
-      $$("[data-pl-del]", box).forEach(b => b.addEventListener("click", async () => { try { await api("/api/plan/delete", { body: { id: Number(b.dataset.plDel) } }); } catch (e) { toast(e.message); return; } loadPlanner(); }));
+      $$("[data-pl-del]", box).forEach(b => b.addEventListener("click", async () => { try { await api("/api/plan/delete", { body: { id: Number(b.dataset.plDel) } }); } catch (e) { toast(e.message); return; } dropReminders({ id: Number(b.dataset.plDel) }); loadPlanner(); }));
       $$("[data-pl-delseries]", box).forEach(b => b.addEventListener("click", async () => {
         if (!(await askConfirm({ title: "Remove the whole plan?", message: "Removes every upcoming session of this plan.", okLabel: "Remove", danger: true }))) return;
-        try { await api("/api/plan/delete", { body: { series_id: Number(b.dataset.plDelseries) } }); } catch (e) { toast(e.message); return; } loadPlanner();
+        try { await api("/api/plan/delete", { body: { series_id: Number(b.dataset.plDelseries) } }); } catch (e) { toast(e.message); return; } dropReminders({ series: Number(b.dataset.plDelseries) }); loadPlanner();
       }));
       const nb = $("#pl-notify", box); if (nb) nb.addEventListener("click", enableReminders);
       const cf = $("#pl-copyfeed", box); if (cf) cf.addEventListener("click", () => copyText(feed, cf, "Copied"));
@@ -1690,7 +1690,7 @@
       if (!("Notification" in window) || !window.isSecureContext || Notification.permission !== "granted" || !state.user) return;
       let sessions;
       try { const d = await api(`/api/planner?members=${encodeURIComponent(String(state.user.id))}`); sessions = d.sessions || []; } catch (e) { return; }
-      reminderTimers.forEach(clearTimeout); reminderTimers = [];
+      reminderTimers.forEach(r => clearTimeout(r.t)); reminderTimers = [];
       let reg = null;
       try { reg = ("serviceWorker" in navigator) ? (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register("/sw.js")) : null; } catch (e) {}
       const now = Date.now();
@@ -1706,11 +1706,19 @@
             else new Notification(title, { body, tag: key });
             try { localStorage.setItem(key, "1"); } catch (e) {}   // only once it really showed
           } catch (e) {
-            if (tries < 3) reminderTimers.push(setTimeout(() => fire(tries + 1), 30000));
+            if (tries < 3) reminderTimers.push({ t: setTimeout(() => fire(tries + 1), 30000), id: s.id, series: s.series_id });
           }
         };
-        reminderTimers.push(setTimeout(() => fire(0), Math.max(0, delay)));
+        reminderTimers.push({ t: setTimeout(() => fire(0), Math.max(0, delay)), id: s.id, series: s.series_id });
       }
+    }
+    // A removed plan's reminder goes at once, even if refetching the plan list fails.
+    function dropReminders(match) {
+      reminderTimers = reminderTimers.filter(r => {
+        const hit = (match.id != null && r.id === match.id) || (match.series != null && r.series === match.series);
+        if (hit) clearTimeout(r.t);
+        return !hit;
+      });
     }
     // Plans more than a day away get picked up as they come into range.
     setInterval(() => scheduleReminders(), 30 * 60000);

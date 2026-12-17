@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,14 +38,28 @@ def load_secret() -> bytes:
             print(f"Warning: couldn’t make {SECRET_PATH.name} private ({type(e).__name__}).")
         return SECRET_PATH.read_bytes()
     val = secrets.token_bytes(32)
-    # Created private from the first byte (no window where others could read it).
+    # Write the whole key to a private temp file first, then link it into place in one step:
+    # no window where others could read it, and no other process can ever see a half-written key.
+    fd, tmp = tempfile.mkstemp(prefix=".secret-", dir=str(DATA_DIR))
     try:
-        fd = os.open(str(SECRET_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    except FileExistsError:
-        return SECRET_PATH.read_bytes()
-    with os.fdopen(fd, "wb") as f:
-        f.write(val)
-    return val
+        with os.fdopen(fd, "wb") as f:
+            f.write(val)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, str(SECRET_PATH))          # fails if another process got there first
+        except FileExistsError:
+            return SECRET_PATH.read_bytes()
+        except OSError:
+            if SECRET_PATH.exists():
+                return SECRET_PATH.read_bytes()
+            os.rename(tmp, str(SECRET_PATH))        # filesystems without hard links
+        return val
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def init_db(cfg) -> None:

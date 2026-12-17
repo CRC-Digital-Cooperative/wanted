@@ -199,6 +199,14 @@ def poll(cfg) -> dict:
             if err:
                 meta_set(conn, "rss_last_error", err)
             else:
+                # The remembered names belong to one feed address. If they're from another one (a switch
+                # whose cleanup didn't finish), start fresh before adding this feed's names.
+                fid = _feed_id(cfg)
+                owner = meta_get(conn, "rss_history_for", "") or ""
+                if owner and owner != fid:
+                    conn.execute("DELETE FROM rss_seen")
+                    conn.execute("DELETE FROM rss_hits")
+                meta_set(conn, "rss_history_for", fid)
                 new = store(conn, items, now)
                 rebuild_hits(conn)
                 meta_set(conn, "rss_last_error", "")
@@ -227,6 +235,12 @@ def status(cfg) -> dict:
     return out
 
 
+def _feed_id(cfg) -> str:
+    """A short fingerprint of the feed address (the address itself holds a private key)."""
+    import hashlib
+    return hashlib.sha256((getattr(cfg, "rss_feed_url", "") or "").encode()).hexdigest()[:16]
+
+
 def replace_feed(save) -> None:
     """Switch to a different feed: save() writes the new address; only if that works is the
     old feed's history cleared. Both happen under the poll lock, so a poll of the old
@@ -246,7 +260,7 @@ def _forget() -> None:
         ensure_tables(conn)
         conn.execute("DELETE FROM rss_seen")
         conn.execute("DELETE FROM rss_hits")
-        for k in ("rss_last_ok", "rss_last_try", "rss_last_error", "rss_last_items", "rss_last_new"):
+        for k in ("rss_last_ok", "rss_last_try", "rss_last_error", "rss_last_items", "rss_last_new", "rss_history_for"):
             meta_set(conn, k, "")
 
 
