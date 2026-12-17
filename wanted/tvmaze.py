@@ -137,11 +137,24 @@ class TVmaze:
         return data
 
     def search(self, query: str) -> list:
+        """TVmaze name search. Quick to give up (a person is waiting on it) and cached a day."""
         q = urllib.parse.quote(query)
-        try:
-            status, data = self.get(f"https://api.tvmaze.com/search/shows?q={q}")
-        except Exception:
-            return []
+        name = "search-" + re.sub(r"[^a-z0-9]+", "-", query.lower())[:60]
+        data, fresh = self._read_cache(name, 24)
+        if not (fresh and isinstance(data, list)):
+            try:
+                status, fetched = self.get(f"https://api.tvmaze.com/search/shows?q={q}", timeout=8, retries=2)
+            except Exception:
+                status, fetched = 0, None
+            if status == 200 and isinstance(fetched, list):
+                data = fetched
+                try:
+                    self._write_cache(name, fetched)
+                except Exception:
+                    pass
+            elif not isinstance(data, list):
+                return []
+        status = 200
         rows = []
         if status == 200 and isinstance(data, list):
             for hit in data[:12]:
@@ -166,10 +179,13 @@ class TVmaze:
         close match for the whole query, it also tries the query with one word left out,
         then puts the closest titles first."""
         from .util import relaxed_queries, title_score
+        start = time.time()
         rows = self.search(query)
         if not any(title_score(query, r.get("name") or "") >= good for r in rows):
             seen = {r.get("tvmaze_id") for r in rows}
             for q2 in relaxed_queries(query, limit=3):
+                if time.time() - start > 12:   # TVmaze is slow right now: show what we have
+                    break
                 for r in self.search(q2):
                     if r.get("tvmaze_id") not in seen:
                         seen.add(r.get("tvmaze_id"))
