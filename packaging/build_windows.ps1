@@ -12,8 +12,8 @@ Copy-Item packaging/README-Windows.txt dist/Wanted/README.txt
 
 # Smoke test: start it in a throwaway folder, load the page, restart it from
 # Settings the way a user would, and load the page again.
-$home_dir = Join-Path $env:RUNNER_TEMP "wanted-smoke"
-if (-not $env:RUNNER_TEMP) { $home_dir = Join-Path $env:TEMP "wanted-smoke" }
+$tmp_root = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$home_dir = Join-Path $tmp_root "wanted-smoke"
 Remove-Item -Recurse -Force $home_dir -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $home_dir | Out-Null
 $env:WANTED_HOME = $home_dir
@@ -51,7 +51,12 @@ try {
   Wait-Page "after restart" | Out-Null
   Write-Host "Smoke test passed: page loads, settings save, restart works."
 } finally {
-  Get-Process -Name Wanted -ErrorAction SilentlyContinue | Stop-Process -Force
+  # Stop only the copy this script built and started (and the one its restart launched), never
+  # another Wanted.exe the same person is running from somewhere else.
+  $smoke_exe = (Resolve-Path "dist/Wanted/Wanted.exe").Path
+  Get-Process -Name Wanted -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and ($_.Path -eq $smoke_exe) } |
+    Stop-Process -Force
 }
 
 New-Item -ItemType Directory -Force dist | Out-Null

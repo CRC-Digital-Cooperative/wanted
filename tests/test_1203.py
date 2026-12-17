@@ -38,6 +38,36 @@ def ep(s, e, m=30):
     return {"season": s, "episode": e, "minutes": m, "title": f"Ep {e}", "estimated": False}
 
 
+
+def wait_until_up(cls, path):
+    """Wait for the test app to answer; if it never does, stop it and fail setup with its log."""
+    for _ in range(150):
+        if cls.proc.poll() is not None:
+            break
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{cls.port}{path}", timeout=1).read()
+            return
+        except Exception:
+            time.sleep(0.1)
+    cls.log.flush()
+    cls.log.seek(0)
+    tail = cls.log.read()[-3000:]
+    cls.tearDownClass()
+    raise RuntimeError("The test copy of Wanted didn't start:\n" + tail)
+
+
+def keep_env(test, keys):
+    """Put these environment variables back the way they were when the test ends."""
+    saved = {k: os.environ.get(k) for k in keys}
+
+    def restore():
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    test.addCleanup(restore)
+
 class FitTest(unittest.TestCase):
     def test_parse_budget(self):
         self.assertEqual(WP.parse_budget("30"), (30, False))
@@ -294,6 +324,17 @@ class MyListTest(DbCase):
         with self.assertRaises(ValueError):
             ST.mark([self.dad], 9999, 1, 1)
 
+    def test_undo_only_takes_back_new_marks(self):
+        mid = self.add_my_show()
+        ST.mark([self.dad], mid, 1, 3, now=self.now)                    # Dad saw it already
+        added = []
+        ST.mark([self.dad, self.kid], mid, 1, 3, now=self.now, added_for=added)
+        self.assertEqual(added, [self.kid])                              # only Kid's mark is new
+        ST.mark(added, mid, 1, 3, watched=False)                          # what Undo sends
+        ep_map, prog = self.state([self.dad, self.kid])
+        self.assertIn((1, 3), prog[self.dad][-mid]["watched"])
+        self.assertNotIn((1, 3), prog.get(self.kid, {}).get(-mid, {}).get("watched", []))
+
     def test_my_list_payload_and_airing(self):
         mid = self.add_my_show()
         cfg = SimpleNamespace(timezone="America/Chicago", streaming_services=[], streaming_cable=True)
@@ -436,6 +477,7 @@ class NoServerModeTest(unittest.TestCase):
     def setUp(self):
         self._active = H._ACTIVE_CFG
         H._ACTIVE_CFG = None
+        keep_env(self, ("PLEX_TOKEN", "TMDB_TOKEN"))
         for k in ("PLEX_TOKEN", "TMDB_TOKEN"):
             os.environ.pop(k, None)
 
@@ -491,19 +533,14 @@ class ServerTest(unittest.TestCase):
         cls.port = s.getsockname()[1]
         s.close()
         (t / "config.ini").write_text(
-            f"[server]\nhost = 127.0.0.1\nport = {cls.port}\ndaily_refresh = off\n[media]\nbackend = none\n"
+            f"[server]\nhost = 127.0.0.1\nport = {cls.port}\n[refresh]\ndaily_refresh = off\n[media]\nbackend = none\n"
             "[downloads]\nclient = none\n[streaming]\nservices = 8\n", encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if k not in ("PLEX_TOKEN", "TMDB_TOKEN")}
         env["WANTED_DATA_DIR"] = str(t / "data")
         cls.log = open(t / "out.log", "w+")
         cls.proc = subprocess.Popen([sys.executable, str(ROOT / "plex_wanted.py"), "--config", str(t / "config.ini")],
                                     cwd=str(ROOT), env=env, stdout=cls.log, stderr=subprocess.STDOUT)
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/api/version", timeout=1).read()
-                break
-            except Exception:
-                time.sleep(0.1)
+        wait_until_up(cls, "/api/version")
 
     @classmethod
     def tearDownClass(cls):
@@ -561,6 +598,11 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn(tok, logtext)                               # the token is never logged
         code, _, body = self.req("/api/cal/reset", {})
         self.assertEqual(self.req(feed)[0], 404)                    # old link stops working
+
+    def test_removed_title_is_a_normal_404(self):
+        code, _, body = self.req("/api/mylist/episodes?id=987654")
+        self.assertEqual(code, 404)
+        self.assertEqual(json.loads(body)["error"], "gone")   # the page reloads its list, no restart banner
 
     def test_watch_and_mylist_endpoints(self):
         code, _, body = self.req("/api/watch?time=30&mood=funny&streaming=1")
