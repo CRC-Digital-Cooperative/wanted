@@ -369,9 +369,11 @@ def remove_title(mid: int) -> None:
 
 
 def mark(user_ids: list, mid: int, season: int, episode: int, watched: bool = True, through: bool = False,
-         now: Optional[float] = None) -> int:
+         now: Optional[float] = None, added_for: Optional[list] = None) -> int:
     """Mark one episode (or a movie: season 0, episode 0) watched/unwatched for these people.
-    through=True also marks every earlier aired episode ("I’m up to here")."""
+    through=True also marks every earlier aired episode ("I’m up to here").
+    added_for, when given, collects the people who didn't already have it marked, so an Undo
+    takes back only what this call added."""
     now = int(time.time() if now is None else now)
     season, episode = int(season), int(episode)
     with db() as conn:
@@ -389,8 +391,11 @@ def mark(user_ids: list, mid: int, season: int, episode: int, watched: bool = Tr
         for u in {int(x) for x in user_ids}:
             for s, e in keys:
                 if watched:
-                    n += conn.execute("INSERT OR IGNORE INTO my_watched (user_id, my_id, season, episode, at) VALUES (?,?,?,?,?)",
-                                      (u, int(mid), s, e, now)).rowcount
+                    got = conn.execute("INSERT OR IGNORE INTO my_watched (user_id, my_id, season, episode, at) VALUES (?,?,?,?,?)",
+                                       (u, int(mid), s, e, now)).rowcount
+                    n += got
+                    if got and added_for is not None and (s, e) == (season, episode) and u not in added_for:
+                        added_for.append(u)
                 else:
                     n += conn.execute("DELETE FROM my_watched WHERE user_id = ? AND my_id = ? AND season = ? AND episode = ?",
                                       (u, int(mid), s, e)).rowcount
