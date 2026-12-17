@@ -5,6 +5,7 @@ previous file, and leave both at mode 600. Values are never logged.
 """
 from __future__ import annotations
 
+import configparser
 import os
 import re
 import shutil
@@ -13,7 +14,8 @@ import threading
 from pathlib import Path
 
 LOCK = threading.Lock()
-SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+# Same header rule as ConfigParser: "[name]" at the start, anything after the "]" is ignored.
+SECTION_RE = re.compile(r"^\[(.+)\]")
 KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*[=:]")
 
 
@@ -84,6 +86,37 @@ def apply_updates(text: str, updates: dict) -> str:
     return "\n".join(out).rstrip("\n") + "\n"
 
 
+def _validate(text: str) -> None:
+    """Refuse to save text that config.ini's reader couldn't load."""
+    try:
+        configparser.ConfigParser(interpolation=None).read_string(text)
+    except configparser.Error as e:
+        where = f" (line {e.lineno})" if getattr(e, "lineno", None) else ""
+        raise ValueError("Settings couldn’t be saved because config.ini would no longer load"
+                         f"{where}. Nothing was changed.") from None
+
+
+def _private_copy(src: Path, dst: Path) -> None:
+    """Copy src to dst through a private temp file, so the copy is never readable by others."""
+    fd, tmp = tempfile.mkstemp(prefix=".config-bak-", suffix=".tmp", dir=str(dst.parent))
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as f, open(src, "rb") as r:
+            shutil.copyfileobj(r, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_config(path: Path, updates: dict, template: Path = None) -> None:
     path = Path(path)
     with LOCK:
@@ -94,14 +127,10 @@ def write_config(path: Path, updates: dict, template: Path = None) -> None:
         else:
             text = "# Wanted settings. Edit in the app under Settings.\n"
         new = apply_updates(text, updates)
+        _validate(new)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            bak = path.with_name(path.name + ".bak")
-            shutil.copyfile(path, bak)
-            try:
-                os.chmod(bak, 0o600)
-            except OSError:
-                pass
+            _private_copy(path, path.with_name(path.name + ".bak"))
         fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
         try:
             try:

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 import urllib.parse
 from http.server import ThreadingHTTPServer
 from typing import Optional
@@ -69,6 +70,17 @@ class ApiError(Exception):
         self.code = code
         self.status = status
         self.message = message or FRIENDLY.get(code) or "Something went wrong."
+
+
+def _created_after(created_at, issued_ts) -> bool:
+    """True when a person row was made after a session was issued (allowing a little clock slack)."""
+    try:
+        made = datetime.fromisoformat(str(created_at or "").replace("Z", "+00:00"))
+        if made.tzinfo is None:
+            made = made.replace(tzinfo=timezone.utc)
+        return made.timestamp() > float(issued_ts) + 5
+    except (ValueError, TypeError):
+        return False
 
 
 def _int(v, field="id") -> int:
@@ -250,13 +262,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.cfg.family_mode:
             return {"id": household_uid(), "name": "Me", "role": "admin", "single": True}
         token = auth.parse_session_cookie(self.headers.get("Cookie") or "")
-        uid = auth.read_session(token, self.server.secret)  # type: ignore
-        if not uid:
+        got = auth.read_session_full(token, self.server.secret)  # type: ignore
+        if not got:
             return None
+        uid, issued = got
         with db() as conn:
             row = F.user_row(conn, uid)
         if not row or row["role"] not in F.VISIBLE_ROLES:
             return None
+        if _created_after(row["created_at"], issued):
+            return None  # signed in before this person existed: it was someone else's session
         return {"id": row["id"], "name": row["name"], "role": row["role"], "single": False}
 
     def require_user(self) -> dict:
@@ -614,15 +629,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "SELECT * FROM users WHERE name = ? COLLATE NOCASE", ((body.get("name") or "").strip(),)
                     ).fetchone()
             name_key = str(row["id"]) if row else str(body.get("name") or uid or "")
-            if auth.pin_is_limited(ip, name_key):
+            ticket = auth.begin_pin_attempt(ip, name_key)
+            if ticket is None:
                 raise ApiError("rate_limited", 429)
             if not row or row["role"] not in F.VISIBLE_ROLES:
-                auth.record_pin_failure(ip, name_key)
                 raise ApiError("bad_login", 401, "Pick your name from the list.")
             if not auth.verify_pin(str(body.get("pin") or ""), row["pin_hash"]):
-                auth.record_pin_failure(ip, name_key)
                 raise ApiError("bad_login", 401)
-            auth.clear_pin_failures(ip, name_key)
+            auth.finish_pin_attempt(ip, name_key, ticket, ok=True)
             token = auth.sign_session(row["id"], self.server.secret)  # type: ignore
             self.send_json({"ok": True, "user": F.public_user(row)}, set_cookie=auth.session_cookie(token))
             return

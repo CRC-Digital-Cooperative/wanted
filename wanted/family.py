@@ -7,7 +7,7 @@ from typing import Optional
 
 from . import refresh as R
 from .auth import hash_pin, valid_pin, verify_pin
-from .db import POSTER_DIR, db, household_uid
+from .db import POSTER_DIR, db, household_uid, meta_get, meta_set
 from .util import now_local_str
 
 VISIBLE_ROLES = ("admin", "member")
@@ -71,6 +71,8 @@ def create_admin(name: str, pin: str) -> dict:
     if not valid_pin(pin, required=True):
         raise ValueError("Choose a PIN of 4 to 6 digits.")
     with db() as conn:
+        # Take the write lock before checking, so two setups at once can't both make an admin.
+        conn.execute("BEGIN IMMEDIATE")
         if not needs_setup(True, conn):
             raise ValueError("An admin account already exists.")
         existing = conn.execute(
@@ -84,11 +86,11 @@ def create_admin(name: str, pin: str) -> dict:
             )
             uid = existing["id"]
         else:
-            cur = conn.execute(
-                "INSERT INTO users (name, pin_hash, created_at, role) VALUES (?, ?, ?, 'admin')",
-                (name, hashed, utc_now()),
+            uid = next_user_id(conn)
+            conn.execute(
+                "INSERT INTO users (id, name, pin_hash, created_at, role) VALUES (?, ?, ?, ?, 'admin')",
+                (uid, name, hashed, utc_now()),
             )
-            uid = cur.lastrowid
         row = user_row(conn, uid)
     return public_user(row)
 
@@ -125,16 +127,18 @@ def add_person(name: str, pin: str = "", role: str = "member") -> dict:
         ).fetchone()
         if exists:
             raise ValueError("That name is already in use.")
-        cur = conn.execute(
-            "INSERT INTO users (name, pin_hash, created_at, role) VALUES (?, ?, ?, ?)",
-            (name, hash_pin(pin) if pin else None, utc_now(), role),
+        uid = next_user_id(conn)
+        conn.execute(
+            "INSERT INTO users (id, name, pin_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+            (uid, name, hash_pin(pin) if pin else None, utc_now(), role),
         )
-        row = user_row(conn, cur.lastrowid)
+        row = user_row(conn, uid)
     return public_user(row)
 
 
 def update_person(person_id: int, name: Optional[str] = None, pin=None, role: Optional[str] = None) -> dict:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the last-admin check and the write happen together
         row = user_row(conn, person_id)
         if not row or (row["role"] not in VISIBLE_ROLES):
             raise ValueError("That person was not found.")
@@ -178,6 +182,7 @@ def update_person(person_id: int, name: Optional[str] = None, pin=None, role: Op
 
 def remove_person(person_id: int, actor_id: int) -> None:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the last-admin check and the delete happen together
         row = user_row(conn, person_id)
         if not row or (row["role"] not in VISIBLE_ROLES):
             raise ValueError("That person was not found.")
@@ -190,6 +195,28 @@ def remove_person(person_id: int, actor_id: int) -> None:
             if admins <= 1:
                 raise ValueError("You need at least one admin.")
         conn.execute("DELETE FROM users WHERE id = ?", (person_id,))
+        # Their private calendar link stops working, and their ID is never handed out again.
+        conn.execute("DELETE FROM meta WHERE key = ?", (f"cal_token:{int(person_id)}",))
+        _remember_user_id(conn, int(person_id))
+
+
+_USER_ID_HIGH = "user_id_high"
+
+
+def _remember_user_id(conn, uid: int) -> None:
+    high = int(meta_get(conn, _USER_ID_HIGH, 0) or 0)
+    if uid > high:
+        meta_set(conn, _USER_ID_HIGH, str(uid))
+
+
+def next_user_id(conn) -> int:
+    """A person ID that has never been used, so a removed person's sign-in or ratings
+    can never pass to someone added later."""
+    top = conn.execute("SELECT COALESCE(MAX(id), 0) m FROM users").fetchone()["m"] or 0
+    high = int(meta_get(conn, _USER_ID_HIGH, 0) or 0)
+    uid = max(int(top), high) + 1
+    _remember_user_id(conn, uid)
+    return uid
 
 
 def _show_meta_from_tvmaze(tv, tvmaze_id: int) -> dict:

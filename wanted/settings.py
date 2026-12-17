@@ -6,6 +6,7 @@ here logs values.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -596,7 +597,7 @@ def save_section(cfg, section: str, body: dict) -> dict:
             hours = float(body.get("interval_hours", cfg.interval_hours) or 0)
         except (TypeError, ValueError):
             return {"ok": False, "error": "Extra refresh hours should be a number (0 for off)."}
-        if hours < 0 or hours > 168:
+        if not math.isfinite(hours) or hours < 0 or hours > 168:
             return {"ok": False, "error": "Extra refresh hours should be between 0 and 168."}
         _write(cfg, {"refresh": {"daily_refresh": "off" if daily in ("none", "disabled") else daily,
                                  "timezone": tz, "interval_hours": f"{hours:g}"}})

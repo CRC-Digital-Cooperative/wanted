@@ -65,6 +65,12 @@ def sign_session(user_id: int, secret: bytes, now: Optional[float] = None) -> st
 
 
 def read_session(token: str, secret: bytes, now: Optional[float] = None) -> Optional[int]:
+    got = read_session_full(token, secret, now)
+    return got[0] if got else None
+
+
+def read_session_full(token: str, secret: bytes, now: Optional[float] = None) -> Optional[tuple]:
+    """(user_id, issued_at) for a valid, unexpired session, else None."""
     if not token or "." not in token:
         return None
     payload, sig = token.rsplit(".", 1)
@@ -80,7 +86,7 @@ def read_session(token: str, secret: bytes, now: Optional[float] = None) -> Opti
     age = (now if now is not None else time.time()) - ts
     if age < 0 or age > SESSION_MAX_AGE:
         return None
-    return uid
+    return uid, ts
 
 
 def session_cookie(token: str, clear: bool = False) -> str:
@@ -105,32 +111,76 @@ def _fail_key(ip: str, name: str) -> tuple:
 
 
 IP_FAIL_LIMIT = 20
+MAX_TRACKED = 5000  # cap on remembered (address, name) pairs, so unknown names can't grow memory
+
+
+def _prune(now: float) -> None:
+    """Drop expired entries everywhere (called with _lock held)."""
+    for key in [k for k, v in _failures.items() if not v or now - v[-1] >= FAIL_WINDOW]:
+        _failures.pop(key, None)
+    if len(_failures) > MAX_TRACKED:
+        # Keep the most recently active pairs; per-address totals are kept first.
+        keep = sorted(_failures.items(), key=lambda kv: (kv[0][1] != "*", -kv[1][-1]))[:MAX_TRACKED]
+        _failures.clear()
+        _failures.update(keep)
+
+
+def _live(key, now: float) -> list:
+    return [t for t in _failures.get(key, []) if now - t < FAIL_WINDOW]
+
+
+def _keys(ip: str, name: str):
+    return ((_fail_key(ip, name), FAIL_LIMIT), (_fail_key(ip, "*"), IP_FAIL_LIMIT))
 
 
 def pin_is_limited(ip: str, name: str) -> bool:
     """True when this name (from this address) or this address overall failed too often."""
     now = time.time()
     with _lock:
-        out = False
-        for key, limit in ((_fail_key(ip, name), FAIL_LIMIT), (_fail_key(ip, "*"), IP_FAIL_LIMIT)):
-            stamps = [t for t in _failures.get(key, []) if now - t < FAIL_WINDOW]
-            _failures[key] = stamps
-            if len(stamps) >= limit:
-                out = True
-        return out
+        return any(len(_live(key, now)) >= limit for key, limit in _keys(ip, name))
 
 
-def record_pin_failure(ip: str, name: str) -> None:
+def begin_pin_attempt(ip: str, name: str) -> Optional[float]:
+    """Reserve one attempt before checking a PIN. Returns a ticket, or None when rate limited.
+
+    The attempt counts as a failure until finish_pin_attempt(..., ok=True) says otherwise,
+    so many requests at once can't all slip past the limit.
+    """
     now = time.time()
     with _lock:
+        _prune(now)
+        keys = _keys(ip, name)
+        if any(len(_live(key, now)) >= limit for key, limit in keys):
+            return None
         hit = False
-        for key, limit in ((_fail_key(ip, name), FAIL_LIMIT), (_fail_key(ip, "*"), IP_FAIL_LIMIT)):
-            stamps = [t for t in _failures.get(key, []) if now - t < FAIL_WINDOW]
+        for key, limit in keys:
+            stamps = _live(key, now)
             stamps.append(now)
             _failures[key] = stamps
             hit = hit or len(stamps) >= limit
-        if hit:
-            log_warning("Too many failed PIN attempts for a family login (rate limited).")
+    if hit:
+        log_warning("Too many failed PIN attempts for a family login (rate limited).")
+    return now
+
+
+def finish_pin_attempt(ip: str, name: str, ticket: float, ok: bool) -> None:
+    """A correct PIN clears that name's failures and returns the reserved attempt."""
+    if not ok:
+        return
+    with _lock:
+        name_key, ip_key = _fail_key(ip, name), _fail_key(ip, "*")
+        _failures.pop(name_key, None)
+        stamps = _failures.get(ip_key)
+        if stamps and ticket in stamps:
+            stamps.remove(ticket)
+            if not stamps:
+                _failures.pop(ip_key, None)
+
+
+def record_pin_failure(ip: str, name: str) -> None:
+    ticket = begin_pin_attempt(ip, name)
+    if ticket is None:
+        return
 
 
 def clear_pin_failures(ip: str, name: str) -> None:

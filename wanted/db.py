@@ -30,13 +30,20 @@ def db() -> sqlite3.Connection:
 def load_secret() -> bytes:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if SECRET_PATH.exists():
+        try:
+            if os.name != "nt" and SECRET_PATH.stat().st_mode & 0o077:
+                os.chmod(SECRET_PATH, 0o600)
+        except OSError as e:
+            print(f"Warning: couldn’t make {SECRET_PATH.name} private ({type(e).__name__}).")
         return SECRET_PATH.read_bytes()
     val = secrets.token_bytes(32)
-    SECRET_PATH.write_bytes(val)
+    # Created private from the first byte (no window where others could read it).
     try:
-        os.chmod(SECRET_PATH, 0o600)
-    except OSError:
-        pass
+        fd = os.open(str(SECRET_PATH), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError:
+        return SECRET_PATH.read_bytes()
+    with os.fdopen(fd, "wb") as f:
+        f.write(val)
     return val
 
 
@@ -551,10 +558,13 @@ def _ensure_columns(conn) -> None:
         );
         """
     )
-    if not have_first:
+    # The table is created by executescript (which commits on its own), so the backfill is
+    # tracked by a flag that commits together with it: a stop in between just reruns it.
+    if not have_first or not meta_get(conn, "wanted_first_backfilled"):
         # Upgrading: everything already on the list counts as seen.
         conn.execute(
             "INSERT OR IGNORE INTO wanted_first (show_id, season, episode, first_seen) "
             "SELECT show_id, season, episode, 0 FROM wanted"
         )
+        meta_set(conn, "wanted_first_backfilled", "1")
     _ensure_1203(conn)

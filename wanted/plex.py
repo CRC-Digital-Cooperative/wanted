@@ -4,36 +4,39 @@ from __future__ import annotations
 import urllib.request
 from typing import Optional
 
+from .config import plex_pair
 from .httputil import http_json, opener_for
 from .util import CLIENT_ID, UA, ids_from_guids
 
 
 def plex_get(cfg, path: str, timeout: int = 90) -> dict:
-    if not cfg.plex_token:
+    base, token = plex_pair(cfg)
+    if not token:
         raise RuntimeError("No Plex token yet. Add it under Settings.")
     opener = opener_for(cfg)
     headers = {
-        "X-Plex-Token": cfg.plex_token,
+        "X-Plex-Token": token,
         "X-Plex-Client-Identifier": CLIENT_ID,
         "Accept": "application/json",
         "X-Plex-Language": "en",
         "User-Agent": UA,
     }
-    url = cfg.plex_url.rstrip("/") + path
+    url = base.rstrip("/") + path
     _status, data = http_json(url, opener, headers, timeout=timeout)
     return data if isinstance(data, dict) else {}
 
 
 def plex_bytes(cfg, path: str, timeout: int = 60) -> Optional[bytes]:
-    if not cfg.plex_token:
+    base, token = plex_pair(cfg)
+    if not token:
         return None
     opener = opener_for(cfg)
     headers = {
-        "X-Plex-Token": cfg.plex_token,
+        "X-Plex-Token": token,
         "X-Plex-Client-Identifier": CLIENT_ID,
         "User-Agent": UA,
     }
-    url = cfg.plex_url.rstrip("/") + path
+    url = base.rstrip("/") + path
     req = urllib.request.Request(url, headers=headers)
     try:
         with opener.open(req, timeout=timeout) as resp:

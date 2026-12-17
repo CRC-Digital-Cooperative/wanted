@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from .config import plex_pair
 from .httputil import build_opener, http_json, opener_for
 from .util import CLIENT_ID, UA, now_local_str
 
@@ -95,9 +96,17 @@ def check_all(cfg, force: bool = False) -> dict:
     for t in threads:
         t.daemon = True
         t.start()
+    deadline = time.monotonic() + CHECK_TIMEOUT + 2
     for t in threads:
-        t.join(timeout=CHECK_TIMEOUT + 2)
-    return _set_cache(results)
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+    snap = dict(results)  # a check that answers late can't change what was reported
+    for key, t in zip(("plex", "qbittorrent", "tvmaze"), threads):
+        if t.is_alive():
+            entry = dict(snap[key])
+            entry["state"] = "error"
+            entry["error"] = "Timed out waiting for a reply."
+            snap[key] = entry
+    return _set_cache(snap)
 
 
 def _color(ok: bool, ms: Optional[float], error: Optional[str]) -> str:
@@ -142,15 +151,16 @@ def _check_plex(cfg) -> dict:
         out["error"] = "No Plex token yet. Add it under Settings."
         return out
     t0 = time.perf_counter()
+    base, token = plex_pair(cfg)
     try:
         opener = opener_for(cfg)
         headers = {
-            "X-Plex-Token": cfg.plex_token,
+            "X-Plex-Token": token,
             "X-Plex-Client-Identifier": CLIENT_ID,
             "Accept": "application/json",
             "User-Agent": UA,
         }
-        url = cfg.plex_url.rstrip("/") + "/identity"
+        url = base.rstrip("/") + "/identity"
         status, data = http_json(url, opener, headers, timeout=CHECK_TIMEOUT, retries=2)
         ms = int((time.perf_counter() - t0) * 1000)
         out["ms"] = ms
