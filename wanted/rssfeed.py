@@ -235,17 +235,26 @@ def status(cfg) -> dict:
     return out
 
 
-def _feed_id(cfg) -> str:
-    """A short fingerprint of the feed address (the address itself holds a private key)."""
+def _url_id(url: str) -> str:
+    """A short fingerprint of a feed address (the address itself holds a private key)."""
     import hashlib
-    return hashlib.sha256((getattr(cfg, "rss_feed_url", "") or "").encode()).hexdigest()[:16]
+    return hashlib.sha256((url or "").encode()).hexdigest()[:16]
 
 
-def replace_feed(save) -> None:
+def _feed_id(cfg) -> str:
+    return _url_id(getattr(cfg, "rss_feed_url", "") or "")
+
+
+def replace_feed(save, old_url: str = "") -> None:
     """Switch to a different feed: save() writes the new address; only if that works is the
     old feed's history cleared. Both happen under the poll lock, so a poll of the old
-    address can't land in between."""
+    address can't land in between. The history is first labelled as the old feed's, so if
+    the cleanup fails, the next poll of the new feed still knows to start fresh."""
     with _LOCK:
+        with db() as conn:
+            ensure_tables(conn)
+            if not (meta_get(conn, "rss_history_for", "") or ""):
+                meta_set(conn, "rss_history_for", _url_id(old_url) if old_url else "unknown")
         save()
         _forget()
 

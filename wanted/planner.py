@@ -85,9 +85,10 @@ def schedule_series(episodes: list, days: list, start_hm: str, end_hm: str, from
                 used += m
                 j += 1
             # Check the session's real length (a long episode can run past the window).
-            end_ts = st_ts + max(5, min(MAX_SESSION_MIN, used)) * 60   # the length that gets saved
+            saved = max(5, min(MAX_SESSION_MIN, used))   # the length that gets saved (and previewed)
+            end_ts = st_ts + saved * 60
             if not any(b0 < end_ts and b1 > st_ts for b0, b1 in (busy or [])):
-                out.append({"start": start, "minutes": used, "episodes": chunk})
+                out.append({"start": start, "minutes": saved, "episodes": chunk})
                 i = j
         d += timedelta(days=1)
     return out

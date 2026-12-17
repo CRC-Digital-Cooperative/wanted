@@ -513,7 +513,7 @@ def save_section(cfg, section: str, body: dict) -> dict:
             msg = res["detail"] + ". Saved."
         if changed:
             # A different feed: start fresh, but only once the new address is saved.
-            rssfeed.replace_feed(lambda: _write(cfg, {"rss": upd}))
+            rssfeed.replace_feed(lambda: _write(cfg, {"rss": upd}), old_url=getattr(cfg, "rss_feed_url", "") or "")
         else:
             _write(cfg, {"rss": upd})
         threading.Thread(target=rssfeed.poll, args=(cfg,), daemon=True).start()

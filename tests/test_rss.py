@@ -123,6 +123,33 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(st["items"], 3)
         self.assertGreaterEqual(st["matched"], 2)
 
+    def test_switch_with_failed_cleanup_never_keeps_old_feed_names(self):
+        """Feed A's names were saved before ownership was tracked. Switching to feed B saves B,
+        then the cleanup fails: the next poll of B must still start fresh."""
+        class A:
+            rss_feed_url = "https://rss.example/feedA"
+            rss_minutes = 15
+
+        class B:
+            rss_feed_url = "https://rss.example/feedB"
+            rss_minutes = 15
+        with D.db() as conn:
+            rssfeed.ensure_tables(conn)
+            rssfeed.store(conn, rssfeed.parse_feed(RSS))     # feed A's history, no owner recorded
+            self.assertEqual(D.meta_get(conn, "rss_history_for", ""), "")
+        with mock.patch.object(rssfeed, "_forget", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                rssfeed.replace_feed(lambda: None, old_url=A.rss_feed_url)
+        with D.db() as conn:
+            self.assertEqual(D.meta_get(conn, "rss_history_for", ""), rssfeed._url_id(A.rss_feed_url))
+        with mock.patch.object(rssfeed, "fetch", return_value=rssfeed.parse_feed(ATOM)):
+            rssfeed.poll(B())
+        with D.db() as conn:
+            titles = [r[0] for r in conn.execute("SELECT title FROM rss_seen")]
+            self.assertEqual(D.meta_get(conn, "rss_history_for", ""), rssfeed._feed_id(B()))
+        self.assertTrue(titles)
+        self.assertFalse([t for t in titles if "Dig" in t])
+
 
 if __name__ == "__main__":
     unittest.main()

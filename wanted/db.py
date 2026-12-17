@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import secrets
 import tempfile
+import time as _time
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,33 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+SECRET_LEN = 32
+
+
+class SecretKeyError(RuntimeError):
+    pass
+
+
+def _read_secret() -> bytes:
+    """The saved key, only if it's complete. A short or empty file is never used to sign sessions."""
+    data = SECRET_PATH.read_bytes()
+    if len(data) != SECRET_LEN:
+        raise SecretKeyError(
+            f"{SECRET_PATH} is damaged ({len(data)} bytes). Stop Wanted, delete that file and start it again "
+            "(everyone will need to sign in again).")
+    return data
+
+
+def _wait_for_secret(seconds: float = 10.0) -> bytes:
+    """Another process is creating the key: wait for the finished file."""
+    end = _time.monotonic() + seconds
+    while _time.monotonic() < end:
+        if SECRET_PATH.exists() and SECRET_PATH.stat().st_size == SECRET_LEN:
+            return _read_secret()
+        _time.sleep(0.05)
+    raise SecretKeyError(f"Timed out waiting for {SECRET_PATH.name} to be created. Start Wanted again.")
+
+
 def load_secret() -> bytes:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if SECRET_PATH.exists():
@@ -36,10 +64,11 @@ def load_secret() -> bytes:
                 os.chmod(SECRET_PATH, 0o600)
         except OSError as e:
             print(f"Warning: couldn’t make {SECRET_PATH.name} private ({type(e).__name__}).")
-        return SECRET_PATH.read_bytes()
-    val = secrets.token_bytes(32)
+        return _read_secret()
+    val = secrets.token_bytes(SECRET_LEN)
     # Write the whole key to a private temp file first, then link it into place in one step:
-    # no window where others could read it, and no other process can ever see a half-written key.
+    # no window where others could read it, no half-written key, and never overwriting a key
+    # another process already published.
     fd, tmp = tempfile.mkstemp(prefix=".secret-", dir=str(DATA_DIR))
     try:
         with os.fdopen(fd, "wb") as f:
@@ -48,13 +77,39 @@ def load_secret() -> bytes:
             os.fsync(f.fileno())
         try:
             os.link(tmp, str(SECRET_PATH))          # fails if another process got there first
+            return val
         except FileExistsError:
-            return SECRET_PATH.read_bytes()
+            return _wait_for_secret()
         except OSError:
+            pass                                     # this filesystem has no hard links
+        # Fallback: whoever creates the lock file first publishes the key; everyone else waits for it.
+        lock = SECRET_PATH.with_name(SECRET_PATH.name + ".lock")
+        try:
+            lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            try:
+                stale = _time.time() - lock.stat().st_mtime > 60
+            except OSError:
+                stale = False
+            if not stale:
+                return _wait_for_secret()
+            # Left behind by a copy that crashed mid-way: take it over.
+            try:
+                os.unlink(str(lock))
+                lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except OSError:
+                return _wait_for_secret()
+        try:
             if SECRET_PATH.exists():
-                return SECRET_PATH.read_bytes()
-            os.rename(tmp, str(SECRET_PATH))        # filesystems without hard links
-        return val
+                return _wait_for_secret()
+            os.replace(tmp, str(SECRET_PATH))        # only the lock holder ever gets here
+            return val
+        finally:
+            os.close(lfd)
+            try:
+                os.unlink(str(lock))
+            except OSError:
+                pass
     finally:
         try:
             os.unlink(tmp)

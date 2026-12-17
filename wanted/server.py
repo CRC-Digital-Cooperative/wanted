@@ -28,7 +28,7 @@ from . import health
 from . import refresh as R
 from . import whatson
 from .paths import RESTART_HOW, runtime
-from .db import DATA_DIR, TEMPLATE, db, household_uid, load_secret, meta_get
+from .db import DATA_DIR, TEMPLATE, db, SecretKeyError, household_uid, load_secret, meta_get
 from .util import APP_VERSION, ISSUES_LABEL, ISSUES_URL, SUPPORT_LABEL, SUPPORT_URL
 from . import autosched
 from . import movies as M
@@ -959,7 +959,10 @@ def _attach_for(main):
 
 
 def serve(cfg, tv):
-    secret = load_secret()
+    try:
+        secret = load_secret()
+    except SecretKeyError as e:
+        raise SystemExit(str(e)) from None
     # After "Restart app now" on Windows the old copy may still hold the port
     # for a moment, so the new copy keeps trying for a few seconds.
     tries = 40 if os.environ.pop("WANTED_RESTARTED", "") == "1" else 1
