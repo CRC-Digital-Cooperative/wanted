@@ -149,38 +149,98 @@ def remember(conn, kind: str, it: dict) -> None:
 # ---------------------------------------------------------------------------
 # My shows
 # ---------------------------------------------------------------------------
-def search(cfg, tv, api, q: str) -> list:
-    """Shows and movies to add. TMDB when a key is set (shows and movies), else TVmaze (shows)."""
+def _tmdb_hits(api, q: str) -> list:
     from . import tmdb as T
+    key = "search-" + re.sub(r"[^a-z0-9]+", "-", q.lower())[:60]
+    try:
+        data = api.get("/search/multi", {"query": q, "include_adult": "false"}, key, 24) or {}
+    except T.TMDBAuthError:
+        data = {}
+    except Exception:
+        data = {}
+    return [r for r in (data.get("results") or [])[:16] if r.get("media_type") in ("tv", "movie") and r.get("id")]
+
+
+def _tmdb_for_tvmaze(api, row: dict) -> Optional[dict]:
+    """The TMDB show for a TVmaze search hit, by its TheTVDB or IMDb id (exact lookups only)."""
+    for path, src, val in (("/find/{}", "tvdb_id", row.get("tvdb")), ("/find/{}", "imdb_id", row.get("imdb"))):
+        val = str(val or "").strip()
+        if not val or not re.fullmatch(r"(tt)?\d+", val):
+            continue
+        try:
+            data = api.get(path.format(val), {"external_source": src}, f"find{src}-{val}", 720) or {}
+        except Exception:
+            data = {}
+        tvr = [r for r in (data.get("tv_results") or []) if r.get("id")]
+        if tvr:
+            return dict(tvr[0], media_type="tv")
+    return None
+
+
+def search(cfg, tv, api, q: str) -> list:
+    """Shows and movies to add. TMDB (shows and movies) when a key is set, plus TVmaze (shows),
+    so streaming-only shows turn up too. Forgiving of one wrong word in the title."""
+    from . import tmdb as T
+    from .util import relaxed_queries, title_score
     q = (q or "").strip()[:80]
     if len(q) < 2:
         return []
     out = []
+    hits = []
     if T.configured(cfg):
         api = api or T.TMDB(cfg)
-        key = "search-" + re.sub(r"[^a-z0-9]+", "-", q.lower())[:60]
+        hits = _tmdb_hits(api, q)
+        if not any(title_score(q, r.get("name") or r.get("title") or "") >= 0.75 for r in hits):
+            seen = {(r["media_type"], r["id"]) for r in hits}
+            for q2 in relaxed_queries(q, limit=3):
+                for r in _tmdb_hits(api, q2):
+                    if (r["media_type"], r["id"]) not in seen:
+                        seen.add((r["media_type"], r["id"]))
+                        hits.append(r)
+                if any(title_score(q, r.get("name") or r.get("title") or "") >= 0.6 for r in hits):
+                    break
+    # TVmaze too: it lists web-only (streaming) shows and copes with small typos.
+    maze = []
+    if tv is not None:
         try:
-            data = api.get("/search/multi", {"query": q, "include_adult": "false"}, key, 24) or {}
-        except T.TMDBAuthError:
-            data = {}
+            maze = tv.search_loose(q)
         except Exception:
-            data = {}
-        hits = [r for r in (data.get("results") or [])[:16] if r.get("media_type") in ("tv", "movie") and r.get("id")]
+            maze = []
+    tmdb_tv = {r["id"] for r in hits if r["media_type"] == "tv"}
+    extra_tvmaze = []
+    for m in maze[:6]:
+        if title_score(q, m.get("name") or "") < 0.5:
+            continue
+        found = _tmdb_for_tvmaze(api, m) if api is not None and T.configured(cfg) else None
+        if not found:
+            # Same title and year as a TMDB hit: it's the same show, keep the TMDB one.
+            key = (re.sub(r"[^a-z0-9]+", "", (m.get("name") or "").lower()), str(m.get("year") or ""))
+            found = next((r for r in hits if r["media_type"] == "tv" and key == (
+                re.sub(r"[^a-z0-9]+", "", (r.get("name") or "").lower()), (r.get("first_air_date") or "")[:4])), None)
+        if found:
+            if found["id"] not in tmdb_tv:
+                tmdb_tv.add(found["id"])
+                hits.append(found)
+        else:
+            extra_tvmaze.append(m)
+    if hits:
         with db() as conn:
             for r in hits:
                 remember(conn, r["media_type"], r)
-        for r in hits:
-            mt = r.get("media_type")
-            d = r.get("first_air_date") or r.get("release_date") or ""
-            out.append({"kind": "show" if mt == "tv" else "movie", "tmdb_id": int(r["id"]), "tvmaze_id": None,
-                        "title": r.get("name") or r.get("title") or "", "year": int(d[:4]) if d[:4].isdigit() else None,
-                        "overview": (r.get("overview") or "")[:200],
-                        "poster": f"/api/foryou/poster/{mt}/{int(r['id'])}" if r.get("poster_path") else ""})
-    if not out and tv is not None:
-        for r in tv.search(q):
-            out.append({"kind": "show", "tmdb_id": None, "tvmaze_id": r.get("tvmaze_id"), "title": r.get("name") or "",
-                        "year": int(r["year"]) if str(r.get("year") or "").isdigit() else None,
-                        "overview": r.get("network") or "", "poster": ""})
+    for r in hits:
+        mt = r.get("media_type")
+        d = r.get("first_air_date") or r.get("release_date") or ""
+        out.append({"kind": "show" if mt == "tv" else "movie", "tmdb_id": int(r["id"]), "tvmaze_id": None,
+                    "title": r.get("name") or r.get("title") or "", "year": int(d[:4]) if d[:4].isdigit() else None,
+                    "overview": (r.get("overview") or "")[:200],
+                    "poster": f"/api/foryou/poster/{mt}/{int(r['id'])}" if r.get("poster_path") else ""})
+    # Without a TMDB key every TVmaze hit is listed; with one, only hits TMDB doesn't know.
+    for r in (maze if not T.configured(cfg) else extra_tvmaze):
+        out.append({"kind": "show", "tmdb_id": None, "tvmaze_id": r.get("tvmaze_id"), "title": r.get("name") or "",
+                    "year": int(r["year"]) if str(r.get("year") or "").isdigit() else None,
+                    "overview": r.get("network") or "", "poster": ""})
+    out.sort(key=lambda r: -title_score(q, r["title"]))
+    out = out[:16]
     with db() as conn:
         have = {(r["kind"], r["tmdb_id"]) for r in conn.execute("SELECT kind, tmdb_id FROM my_titles WHERE tmdb_id IS NOT NULL")}
         have |= {(r["kind"], "m", r["tvmaze_id"]) for r in conn.execute("SELECT kind, tvmaze_id FROM my_titles WHERE tvmaze_id IS NOT NULL")}

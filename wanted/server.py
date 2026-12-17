@@ -406,7 +406,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/tvmaze/search":
             self.require_user()
             q = (qs.get("q") or [""])[0].strip()[:100]
-            rows = tv.search(q) if tv and q else []
+            rows = tv.search_loose(q) if tv and q else []
             whatson._save_image_index([r for r in rows if r.get("tvmaze_id")])
             for r in rows:
                 r["has_poster"] = bool(r.pop("image_url", "")) and bool(getattr(cfg, "schedule_images", True))
