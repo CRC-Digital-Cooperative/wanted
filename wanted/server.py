@@ -597,6 +597,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if R1203.handle_post(self, path, body):
             return
 
+        if path == "/api/whats-new/hide":
+            self.require_admin()
+            self.send_json({"ok": True, "hidden": whatsnew.set_hidden(str(body.get("kind") or ""), str(body.get("value") or ""),
+                                                                      bool(body.get("hidden", True)))})
+            return
+
         # ---- sign-in -----------------------------------------------------
         if path == "/api/setup":
             if not cfg.family_mode or not F.needs_setup(True):

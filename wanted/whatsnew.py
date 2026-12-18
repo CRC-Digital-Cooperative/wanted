@@ -126,7 +126,8 @@ def premieres_for_day(tv, day: date, country: str, today: date, force: bool = Fa
         except Exception:
             pass
     out, seen, ok = [], set(), True
-    for source, fetch in (("broadcast", tv.schedule), ("web", tv.schedule_web)):
+    web = getattr(tv, "schedule_web_all", None) or tv.schedule_web
+    for source, fetch in (("broadcast", tv.schedule), ("web", web)):
         rows, err = fetch(day, country=country, force=force and not final)
         if err and not rows:
             ok = False
@@ -196,6 +197,60 @@ def build(cfg, tv, progress=lambda done, total: None, force: bool = False, today
             "failed": failed, "days": len(days), "error": error}
 
 
+HIDE_KINDS = ("networks", "genres", "languages")
+
+
+def _hidden_path():
+    from . import db as D        # read at call time, so WANTED_DATA_DIR / tests apply
+    return D.DATA_DIR / "whatsnew_hidden.json"
+
+
+def hidden() -> dict:
+    """Networks, genres and languages the household hid from What's new."""
+    try:
+        data = json.loads(_hidden_path().read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    return {k: sorted({str(x)[:60] for x in (data.get(k) or []) if str(x).strip()}) for k in HIDE_KINDS}
+
+
+def set_hidden(kind: str, value: str, hide: bool) -> dict:
+    kind = {"network": "networks", "genre": "genres", "language": "languages"}.get(kind, kind)
+    if kind not in HIDE_KINDS:
+        raise ValueError("Pick a network, genre or language.")
+    value = str(value or "").strip()[:60]
+    if not value:
+        raise ValueError("Pick a network, genre or language.")
+    with _LOCK:
+        cur = hidden()
+        items = set(cur[kind])
+        if hide:
+            items.add(value)
+        else:
+            items.discard(value)
+        cur[kind] = sorted(items)[:300]
+        p = _hidden_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur), encoding="utf-8")
+        tmp.replace(p)
+    return cur
+
+
+def _facets(rows: list) -> dict:
+    """What the list covers: each network/service, genre and language with how many shows."""
+    out = {}
+    for key, field in (("networks", "network"), ("genres", "genres"), ("languages", "language")):
+        counts = {}
+        for r in rows:
+            vals = r.get(field) or []
+            for v in (vals if isinstance(vals, list) else [vals]):
+                if v:
+                    counts[v] = counts.get(v, 0) + 1
+        out[key] = [{"name": k, "count": n} for k, n in sorted(counts.items(), key=lambda x: (-x[1], x[0].lower()))]
+    return out
+
+
 def _decorate(cfg, payload: dict) -> dict:
     """Library, Tracked and My services marks, from the local DB (no network)."""
     from .whatson import _library_maps
@@ -208,11 +263,11 @@ def _decorate(cfg, payload: dict) -> dict:
     for r in payload.get("shows") or []:
         local = by_tvmaze.get(r["tvmaze_id"]) or (by_imdb.get(str(r.get("imdb") or "").lower()) if r.get("imdb") else None)
         on_mine = (service_key(r.get("network")) in mine) or (cable and r.get("broadcast"))
-        row = {k: v for k, v in r.items() if k not in ("image_url", "chan_country", "source", "imdb", "language")}
+        row = {k: v for k, v in r.items() if k not in ("image_url", "chan_country", "source", "imdb")}
         row.update(show_id=local["id"] if local else None, in_plex=bool(local and local["in_plex"]),
                    tracked=bool(local and local["track"]), mine=bool(on_mine), has_poster=bool(images and r.get("image_url")))
         shows.append(row)
-    return dict(payload, shows=shows, services=bool(mine or cable))
+    return dict(payload, shows=shows, services=bool(mine or cable), facets=_facets(shows), hidden=hidden())
 
 
 def _run(cfg, tv, key: str, force: bool) -> None:

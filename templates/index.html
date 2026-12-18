@@ -567,6 +567,13 @@
     .genres { color: var(--faint); font-size: 11px; }
     .wn-opts { margin: -4px 0 12px; }
     .wn-opts .chip { font-size: 12px; padding: 5px 10px; }
+    .wn-panel { margin: 0 0 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
+    .wn-panel h4 { margin: 10px 0 6px; font-size: 13px; }
+    .wn-panel h4:first-child { margin-top: 0; }
+    .wn-panel .chips { margin: 0; }
+    .wn-panel .chip { font-size: 12px; padding: 4px 9px; }
+    .wn-panel .chip.off { opacity: .55; text-decoration: line-through; }
+    .wn-panel .chip .count { margin-left: 4px; opacity: .7; }
     .wo-exclude { margin: 0 0 18px; padding-top: 10px; border-top: 1px solid var(--line); }
     .wo-exclude .chip { font-size: 12px; padding: 5px 10px; }
     .chip.exclude-off { opacity: 0.55; }
@@ -954,7 +961,9 @@
           <button class="chip" type="button" data-wn="new">New shows</button>
           <button class="chip" type="button" data-wn="season">New seasons</button>
           <button class="chip hidden" type="button" id="wn-mine" title="Only what’s on the streaming services ticked in Settings">My services only</button>
+          <button class="chip" type="button" id="wn-cover" title="See every network and streaming service in this list, and hide the ones you don’t care about">Networks, genres &amp; languages…</button>
         </div>
+        <div class="wn-panel hidden" id="wn-panel"></div>
         <div class="chips wo-exclude" id="wo-exclude">
           <button class="chip on" data-exclude="news">Hide news</button>
           <button class="chip on" data-exclude="sports">Hide sports</button>
@@ -1089,7 +1098,8 @@
     let schedule = { shows: [], networks: [], types: [], loaded: false, loading: false, error: "", warning: "" };
     // What's new: premieres (new shows + new seasons) from the last 3 months, TV and streaming.
     const whatsnew = { shows: [], loaded: false, loading: false, building: false, done: 0, total: 0, error: "", since: "",
-                       services: false, kind: "all", mine: false, timer: null };
+                       services: false, kind: "all", mine: false, timer: null,
+                       facets: { networks: [], genres: [], languages: [] }, hidden: { networks: [], genres: [], languages: [] }, panel: false };
     let woExclude = { news: true, sports: true, talk: true };
     let hiddenKeys = new Set();
     let cardIndex = [];
@@ -2033,6 +2043,10 @@
         $$("#wn-opts .chip[data-wn]").forEach(x => x.classList.toggle("on", x === c));
         renderShows();
       }));
+      $("#wn-cover").addEventListener("click", () => {
+        whatsnew.panel = !whatsnew.panel;
+        renderShows();
+      });
       $("#wn-mine").addEventListener("click", () => {
         whatsnew.mine = !whatsnew.mine;
         $("#wn-mine").classList.toggle("on", whatsnew.mine);
@@ -2653,6 +2667,7 @@
         Object.assign(whatsnew, {
           shows: d.shows || [], building: !!d.building, done: d.done || 0, total: d.total || 0,
           error: d.error || "", since: d.since || "", services: !!d.services, loaded: !!d.loaded,
+          facets: d.facets || whatsnew.facets, hidden: d.hidden || whatsnew.hidden,
         });
       } catch (e) {
         whatsnew.error = e.code === "restart" ? RESTART_MSG : (e.message || "Couldn’t load What’s new. Try again in a minute.");
@@ -2663,6 +2678,38 @@
       // The first build takes a minute or two: check back while the list is open.
       if (whatsnew.building && showFilter === "whatsnew") whatsnew.timer = setTimeout(() => loadWhatsNew(), 3000);
       if (showFilter === "whatsnew") renderShows();
+    }
+    function wnHiddenBy(s) {
+      const h = whatsnew.hidden || {};
+      if (s.network && (h.networks || []).includes(s.network)) return true;
+      if (s.wn_language && (h.languages || []).includes(s.wn_language)) return true;
+      return (s.genres || []).some(g => (h.genres || []).includes(g));
+    }
+    function renderWnPanel() {
+      const box = $("#wn-panel");
+      $("#wn-cover").classList.toggle("on", whatsnew.panel);
+      if (!whatsnew.panel || showFilter !== "whatsnew") { box.classList.add("hidden"); box.innerHTML = ""; return; }
+      box.classList.remove("hidden");
+      const f = whatsnew.facets || {}, h = whatsnew.hidden || {};
+      const admin = isAdmin();
+      const group = (title, kind, list, hid) => !list.length ? "" : `<h4>${title}</h4><div class="chips">${list.map(x => {
+        const off = hid.includes(x.name);
+        return `<button class="chip${off ? " off" : ""}" type="button" ${admin ? `data-wn-hide="${kind}" data-v="${esc(x.name)}" data-off="${off ? 1 : 0}"` : "disabled"}
+          title="${off ? "Hidden from What’s new. Click to show it again." : "Click to hide this from What’s new"}">${esc(x.name)}<span class="count">${x.count}</span></button>`;
+      }).join("")}</div>`;
+      const hiddenNames = [...(h.networks || []), ...(h.genres || []), ...(h.languages || [])];
+      box.innerHTML = `<div class="hint" style="margin-bottom:8px">Every network and streaming service in the last 3 months of premieres, with how many shows each has. ${admin ? "Click one to hide it (and again to bring it back)." : "Your admin can hide the ones you don’t care about."}${hiddenNames.length ? ` Hidden now: ${esc(hiddenNames.join(", "))}.` : ""}</div>`
+        + group("Networks &amp; streaming services", "network", f.networks || [], h.networks || [])
+        + group("Genres", "genre", f.genres || [], h.genres || [])
+        + ((f.languages || []).length > 1 ? group("Languages", "language", f.languages || [], h.languages || []) : "");
+      $$("[data-wn-hide]", box).forEach(b => b.addEventListener("click", async () => {
+        const hide = b.dataset.off !== "1";
+        try {
+          const r = await api("/api/whats-new/hide", { body: { kind: b.dataset.wnHide, value: b.dataset.v, hidden: hide } });
+          whatsnew.hidden = r.hidden || whatsnew.hidden;
+        } catch (e) { toast(e.message); return; }
+        renderShows();
+      }));
     }
     function whatsNewCards() {
       const byT = {};
@@ -2675,13 +2722,14 @@
           network: s.network || prev.network || "", is_streaming: !!s.is_streaming, genres: s.genres || prev.genres || [],
           type: s.type || prev.type || "", weight: s.weight || prev.weight || 0,
           in_plex: !!(s.in_plex || prev.in_plex), tracked: !!(s.tracked || prev.tracked),
-          new_series: s.kind === "new", wn_kind: s.kind, wn_mine: !!s.mine,
+          new_series: s.kind === "new", wn_kind: s.kind, wn_mine: !!s.mine, wn_language: s.language || "",
           has_poster: !!(prev.has_poster || s.has_poster),
           poster: prev.has_poster ? ("/api/poster/" + prev.id) : (s.has_poster ? ("/api/poster/tvmaze/" + s.tvmaze_id) : ""),
           latest_release: label, latest_airdate: s.airdate || "", latest_code: "", latest_name: "",
           next_release: "", next_code: "", next_airdate: "", next_name: "",
         });
       });
+      rows = rows.filter(s => !wnHiddenBy(s));
       if (whatsnew.kind !== "all") rows = rows.filter(s => s.wn_kind === whatsnew.kind);
       if (whatsnew.mine && whatsnew.services) rows = rows.filter(s => s.wn_mine);
       return rows;
@@ -2865,6 +2913,7 @@
       const wn = showFilter === "whatsnew";
       $("#wn-opts").classList.toggle("hidden", !wn);
       $("#wn-mine").classList.toggle("hidden", !whatsnew.services);
+      renderWnPanel();
       if (wn) {
         if (whatsnew.error && !whatsnew.shows.length) {
           setScheduleStatus(`${esc(whatsnew.error)} <button class="btn" id="btn-wn-retry" type="button">Retry</button>`, true);

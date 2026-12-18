@@ -138,12 +138,41 @@ class Case(unittest.TestCase):
         self.assertIsInstance(second["shows"], list)
 
 
+class HideAndGlobal(Case):
+    def test_hide_networks_genres_languages(self):
+        self.assertEqual(WN.hidden(), {"networks": [], "genres": [], "languages": []})
+        WN.set_hidden("network", "Hulu", True)
+        WN.set_hidden("genre", "Telenovela", True)
+        WN.set_hidden("language", "Spanish", True)
+        WN.set_hidden("network", "Hulu", False)
+        self.assertEqual(WN.hidden(), {"networks": [], "genres": ["Telenovela"], "languages": ["Spanish"]})
+        with self.assertRaises(ValueError):
+            WN.set_hidden("color", "red", True)
+        out = WN._decorate(self.cfg, WN.build(self.cfg, self.tv, today=TODAY))
+        self.assertEqual(out["hidden"]["genres"], ["Telenovela"])
+        nets = {f["name"]: f["count"] for f in out["facets"]["networks"]}
+        self.assertEqual(nets["Hulu"], 1)
+        self.assertIn("Drama", {f["name"] for f in out["facets"]["genres"]})
+
+    def test_uses_worldwide_web_schedule_for_netflix(self):
+        d = self.d
+        netflix_new = show(20, "Netflix Original", d(4), web=NETFLIX)
+        peacock_new = show(21, "Peacock Original", d(4), web={"name": "Peacock", "country": {"code": "US"}})
+        tv = FakeTV()
+        tv.schedule_web_all = lambda day, country="US", force=False: (
+            ([ep(netflix_new, 1, 1, d(4)), ep(peacock_new, 1, 1, d(4))] if day.isoformat() == d(4) else []), None)
+        titles = {r["title"] for r in WN.build(self.cfg, tv, today=TODAY)["shows"]}
+        self.assertEqual(titles, {"Netflix Original", "Peacock Original"})
+
+
 class Page(unittest.TestCase):
     def test_page_has_whats_new(self):
         page = (Path(__file__).resolve().parent.parent / "templates" / "index.html").read_text(encoding="utf-8")
         self.assertIn('data-filter="whatsnew"', page)
         self.assertIn("/api/whats-new", page)
         self.assertIn('id="wn-mine"', page)
+        self.assertIn('id="wn-panel"', page)
+        self.assertIn("/api/whats-new/hide", page)
 
 
 if __name__ == "__main__":
