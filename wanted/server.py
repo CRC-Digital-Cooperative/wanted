@@ -25,7 +25,7 @@ from . import routes1203 as R1203
 from . import family as F
 from . import health
 from . import refresh as R
-from . import whatson
+from . import whatson, whatsnew
 from .paths import RESTART_HOW, runtime
 from .db import DATA_DIR, TEMPLATE, db, household_uid, load_secret, meta_get
 from .util import APP_VERSION, ISSUES_LABEL, ISSUES_URL, SUPPORT_LABEL, SUPPORT_URL
@@ -401,6 +401,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             force = (qs.get("force") or qs.get("retry") or ["0"])[0] in ("1", "true", "yes")
             payload = whatson.get_whats_on(cfg, tv, progress=lambda m, **k: None, force=force)
             self.send_json(payload)
+            return
+
+        if path == "/api/whats-new":
+            self.require_user()
+            force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+            self.send_json(whatsnew.get(cfg, tv, force=force))
             return
 
         if path == "/api/tvmaze/search":

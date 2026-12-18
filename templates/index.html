@@ -565,6 +565,8 @@
       letter-spacing: 0.04em; text-transform: uppercase;
     }
     .genres { color: var(--faint); font-size: 11px; }
+    .wn-opts { margin: -4px 0 12px; }
+    .wn-opts .chip { font-size: 12px; padding: 5px 10px; }
     .wo-exclude { margin: 0 0 18px; padding-top: 10px; border-top: 1px solid var(--line); }
     .wo-exclude .chip { font-size: 12px; padding: 5px 10px; }
     .chip.exclude-off { opacity: 0.55; }
@@ -940,11 +942,18 @@
           <button class="chip" data-filter="week">All airing this week</button>
           <button class="chip" data-filter="missing">Not in library</button>
           <button class="chip" data-filter="new">New series</button>
+          <button class="chip" data-filter="whatsnew" title="New shows and new seasons from the last 3 months, on TV and streaming">What’s new · 3 months</button>
           <button class="chip admin-only" data-filter="undecided" title="Shows you haven’t marked Track or Don’t care yet">Undecided <span class="count" id="undecided-count"></span></button>
           <button class="chip" data-filter="tracked">Tracked</button>
           <button class="chip admin-only" data-filter="skipped">Don’t care <span class="count" id="dontcare-count"></span></button>
           <button class="chip" data-filter="ended">Ended</button>
           <button class="chip" id="hide-complete" type="button" title="Hide shows where every aired season is in Plex (and hide complete seasons on cards)">Hide complete</button>
+        </div>
+        <div class="chips wn-opts hidden" id="wn-opts">
+          <button class="chip on" type="button" data-wn="all">New shows &amp; seasons</button>
+          <button class="chip" type="button" data-wn="new">New shows</button>
+          <button class="chip" type="button" data-wn="season">New seasons</button>
+          <button class="chip hidden" type="button" id="wn-mine" title="Only what’s on the streaming services ticked in Settings">My services only</button>
         </div>
         <div class="chips wo-exclude" id="wo-exclude">
           <button class="chip on" data-exclude="news">Hide news</button>
@@ -1078,6 +1087,9 @@
     let showFilter = "library";
     let openShows = {};
     let schedule = { shows: [], networks: [], types: [], loaded: false, loading: false, error: "", warning: "" };
+    // What's new: premieres (new shows + new seasons) from the last 3 months, TV and streaming.
+    const whatsnew = { shows: [], loaded: false, loading: false, building: false, done: 0, total: 0, error: "", since: "",
+                       services: false, kind: "all", mine: false, timer: null };
     let woExclude = { news: true, sports: true, talk: true };
     let hiddenKeys = new Set();
     let cardIndex = [];
@@ -1313,7 +1325,7 @@
         const params = new URLSearchParams(location.search);
         const raw = (params.get("view") || (location.hash || "").replace(/^#/, "") || "").toLowerCase();
         const f = (params.get("filter") || "").toLowerCase();
-        if (["library","week","missing","new","undecided","tracked","skipped","ended"].includes(f)) showFilter = f;
+        if (["library","week","missing","new","whatsnew","undecided","tracked","skipped","ended"].includes(f)) showFilter = f;
         const sub = (params.get("sub") || "").toLowerCase();
         if (["picks", "rate", "ratings"].includes(sub)) foryou.sub = sub;
         if (sub === "discover") movies.sub = "discover";
@@ -1865,6 +1877,7 @@
       if (view === "shows" && needsSchedule(showFilter)) loadSchedule();
       // Admins: load this week's schedule in the background so the Undecided count is complete.
       else if (isAdmin() && !schedule.loaded && !schedule.loading && !schedule.error) loadSchedule();
+      if (view === "shows" && showFilter === "whatsnew") loadWhatsNew();
       if (view === "requests") loadRequests();
       if (view === "people") loadPeople();
       if (view === "settings") loadSettings();
@@ -1983,6 +1996,7 @@
       $$(".tab").forEach(t => t.addEventListener("click", () => {
         view = t.dataset.view;
         if (view === "shows" && needsSchedule(showFilter)) loadSchedule();
+        if (view === "shows" && showFilter === "whatsnew") loadWhatsNew();
         if (view === "requests") loadRequests();
         if (view === "people") loadPeople();
         if (view === "myrequests") loadMyRequests();
@@ -2011,8 +2025,19 @@
       $$("#show-chips .chip[data-filter]").forEach(c => c.addEventListener("click", () => {
         showFilter = c.dataset.filter;
         if (needsSchedule(showFilter)) loadSchedule();
+        if (showFilter === "whatsnew") loadWhatsNew();
         render();
       }));
+      $$("#wn-opts .chip[data-wn]").forEach(c => c.addEventListener("click", () => {
+        whatsnew.kind = c.dataset.wn;
+        $$("#wn-opts .chip[data-wn]").forEach(x => x.classList.toggle("on", x === c));
+        renderShows();
+      }));
+      $("#wn-mine").addEventListener("click", () => {
+        whatsnew.mine = !whatsnew.mine;
+        $("#wn-mine").classList.toggle("on", whatsnew.mine);
+        renderShows();
+      });
       $$("#wo-exclude .chip").forEach(c => c.addEventListener("click", () => {
         const k = c.dataset.exclude;
         woExclude[k] = !woExclude[k];
@@ -2576,6 +2601,7 @@
       const nets = new Set(), types = new Set();
       for (const s of state.shows) { if (s.network) nets.add(s.network); }
       for (const s of (schedule.shows || [])) { if (s.network) nets.add(s.network); if (s.type) types.add(s.type); }
+      for (const s of (whatsnew.shows || [])) { if (s.network) nets.add(s.network); if (s.type) types.add(s.type); }
       const netList = [...nets].sort((a, b) => a.localeCompare(b));
       const typeList = [...types].sort((a, b) => a.localeCompare(b));
       const netHtml = '<option value="">All networks</option>' + netList.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
@@ -2616,6 +2642,49 @@
         schedule.loading = false;
         renderShows();
       }
+    }
+
+    async function loadWhatsNew(force) {
+      if (whatsnew.loading) return;
+      clearTimeout(whatsnew.timer);
+      whatsnew.loading = true;
+      try {
+        const d = await api("/api/whats-new" + (force ? "?force=1" : ""));
+        Object.assign(whatsnew, {
+          shows: d.shows || [], building: !!d.building, done: d.done || 0, total: d.total || 0,
+          error: d.error || "", since: d.since || "", services: !!d.services, loaded: !!d.loaded,
+        });
+      } catch (e) {
+        whatsnew.error = e.code === "restart" ? RESTART_MSG : (e.message || "Couldn’t load What’s new. Try again in a minute.");
+        whatsnew.building = false;
+      } finally {
+        whatsnew.loading = false;
+      }
+      // The first build takes a minute or two: check back while the list is open.
+      if (whatsnew.building && showFilter === "whatsnew") whatsnew.timer = setTimeout(() => loadWhatsNew(), 3000);
+      if (showFilter === "whatsnew") renderShows();
+    }
+    function whatsNewCards() {
+      const byT = {};
+      for (const s of libraryCards()) if (s.tvmaze_id) byT[String(s.tvmaze_id)] = s;
+      let rows = (whatsnew.shows || []).map(s => {
+        const prev = byT[String(s.tvmaze_id)] || {};
+        const label = s.kind === "new" ? "Series premiere" : `Season ${s.season} premiere`;
+        return Object.assign({}, prev, {
+          id: prev.id || s.show_id || null, tvmaze_id: s.tvmaze_id, title: s.title || prev.title,
+          network: s.network || prev.network || "", is_streaming: !!s.is_streaming, genres: s.genres || prev.genres || [],
+          type: s.type || prev.type || "", weight: s.weight || prev.weight || 0,
+          in_plex: !!(s.in_plex || prev.in_plex), tracked: !!(s.tracked || prev.tracked),
+          new_series: s.kind === "new", wn_kind: s.kind, wn_mine: !!s.mine,
+          has_poster: !!(prev.has_poster || s.has_poster),
+          poster: prev.has_poster ? ("/api/poster/" + prev.id) : (s.has_poster ? ("/api/poster/tvmaze/" + s.tvmaze_id) : ""),
+          latest_release: label, latest_airdate: s.airdate || "", latest_code: "", latest_name: "",
+          next_release: "", next_code: "", next_airdate: "", next_name: "",
+        });
+      });
+      if (whatsnew.kind !== "all") rows = rows.filter(s => s.wn_kind === whatsnew.kind);
+      if (whatsnew.mine && whatsnew.services) rows = rows.filter(s => s.wn_mine);
+      return rows;
     }
 
     // ---------- cards ----------
@@ -2793,7 +2862,23 @@
       $$("#show-chips .chip[data-filter]").forEach(c => c.classList.toggle("on", c.dataset.filter === showFilter));
       fillShowFilters();
       const sched = needsSchedule(showFilter);
-      if (sched && schedule.loading) {
+      const wn = showFilter === "whatsnew";
+      $("#wn-opts").classList.toggle("hidden", !wn);
+      $("#wn-mine").classList.toggle("hidden", !whatsnew.services);
+      if (wn) {
+        if (whatsnew.error && !whatsnew.shows.length) {
+          setScheduleStatus(`${esc(whatsnew.error)} <button class="btn" id="btn-wn-retry" type="button">Retry</button>`, true);
+        } else if (whatsnew.building) {
+          const pct = whatsnew.total ? Math.round(whatsnew.done * 100 / whatsnew.total) : 0;
+          setScheduleStatus(whatsnew.loaded
+            ? `Updating the last 3 months of premieres from TVmaze… ${pct}%`
+            : `Loading 3 months of premieres from TVmaze (${pct}%). The first time takes a minute or two; after that it’s quick.`, false);
+        } else {
+          setScheduleStatus("", false);
+        }
+        const r = $("#btn-wn-retry");
+        if (r) r.addEventListener("click", () => loadWhatsNew(true));
+      } else if (sched && schedule.loading) {
         setScheduleStatus("Loading TVmaze schedules for the last 7 days and the next 7…", false);
       } else if (sched && schedule.error) {
         setScheduleStatus(`${esc(schedule.error)} <button class="btn" id="btn-schedule-retry" type="button">Retry</button>`, true);
@@ -2814,6 +2899,8 @@
       let rows;
       if (showFilter === "undecided") {
         rows = isAdmin() ? undecidedCards() : [];
+      } else if (wn) {
+        rows = whatsNewCards();
       } else if (sched) {
         if (!schedule.loaded && !schedule.shows.length) {
           box.innerHTML = schedule.error
@@ -2852,6 +2939,7 @@
       else if (mode === "popularity") rows.sort((a, b) => (b.weight || 0) - (a.weight || 0) || titleOf(a).localeCompare(titleOf(b)));
       else if (mode === "latest") rows.sort((a, b) => latestKey(b).localeCompare(latestKey(a)) || titleOf(a).localeCompare(titleOf(b)));
       else if (mode === "missing") rows.sort((a, b) => (b.missing_count || 0) - (a.missing_count || 0) || titleOf(a).localeCompare(titleOf(b)));
+      else if (wn) rows.sort((a, b) => latestKey(b).localeCompare(latestKey(a)) || (b.weight || 0) - (a.weight || 0) || titleOf(a).localeCompare(titleOf(b)));
       else if (showFilter !== "skipped") rows.sort((a, b) => nextKey(a).localeCompare(nextKey(b)) || (b.weight || 0) - (a.weight || 0) || titleOf(a).localeCompare(titleOf(b)));
       $("#shows-count").textContent = rows.length;
       updateCounts();
@@ -2862,6 +2950,8 @@
       if (!rows.length) {
         let hint;
         if (showFilter === "undecided") hint = schedule.loading ? "Loading this week’s schedule…" : "Nothing left to decide. Every running show is either Tracked or Don’t care.";
+        else if (wn) hint = whatsnew.building && !whatsnew.loaded ? "Loading the last 3 months of premieres…"
+          : (whatsnew.mine ? "Nothing new on your services matches these filters." : "No new shows or seasons match these filters.");
         else if (showFilter === "skipped") hint = "Nothing hidden. Click Don’t care on any show to hide it everywhere; it will show up here with a Show again button.";
         else if (state.shows.some(s => s.in_plex)) hint = "No shows match these filters.";
         else hint = isAdmin() ? "Hit Refresh to load your Plex library, or open All airing this week to browse what’s on TV and streaming." : "Open All airing this week to browse what’s on TV and streaming.";
@@ -2981,6 +3071,8 @@
     function setLocalTrack(c, track) {
       const row = (schedule.shows || []).find(s => c.tvmaze_id && String(s.tvmaze_id) === String(c.tvmaze_id));
       if (row) row.tracked = track;
+      const wrow = (whatsnew.shows || []).find(s => c.tvmaze_id && String(s.tvmaze_id) === String(c.tvmaze_id));
+      if (wrow) wrow.tracked = track;
       const lib = (state.shows || []).find(s => (c.id && String(s.id) === String(c.id)) || (c.tvmaze_id && String(s.tvmaze_id) === String(c.tvmaze_id)));
       if (lib) lib.track = track;
     }
