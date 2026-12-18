@@ -41,6 +41,7 @@ class RefreshState:
         self.progress_current = 0
         self.progress_total = 0
         self.library_warning = ""
+        self.rev = 0  # goes up each time a refresh finishes, so pages know to reload
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -57,6 +58,7 @@ class RefreshState:
                 "progress_current": self.progress_current,
                 "progress_total": self.progress_total,
                 "library_warning": self.library_warning,
+                "rev": self.rev,
             }
 
     def set(self, **kwargs):
@@ -219,7 +221,33 @@ def ignored(ignores, show, season, episode) -> bool:
     return False
 
 
-def compute_wanted(conn, cfg, tv, qbit_hits: dict, progress):
+def _eps_checked(tv, tid):
+    """(episodes, ok) from TVmaze; ok False means "couldn't tell", not "no episodes"."""
+    if hasattr(tv, "episodes_checked"):
+        return tv.episodes_checked(int(tid))
+    return tv.episodes(int(tid)) or [], True
+
+
+_HIT_RANK = {"done": 0, "downloading": 1, "stalled": 2}
+
+
+def _best_hit(qbit_hits: dict, keys):
+    """The most useful download for an episode: finished beats downloading beats stalled,
+    then the exact episode beats its season pack beats a Complete pack."""
+    found = []
+    for i, k in enumerate(keys):
+        h = qbit_hits.get(k)
+        if h is None:
+            continue
+        if isinstance(h, str):            # older callers: a finished torrent's name
+            h = {"kind": "done", "name": h, "progress": 1.0}
+        found.append((_HIT_RANK.get(h.get("kind"), 3), i, h))
+    return min(found, key=lambda t: (t[0], t[1]))[2] if found else None
+
+
+def compute_wanted(conn, cfg, tv, qbit_hits, progress):
+    """Rebuild Need to find. qbit_hits=None means "no new download info": each episode keeps
+    the download status (and times) last seen for it."""
     today = date.today()
     try:
         window_start = date(today.year - cfg.years, today.month, today.day)
@@ -233,6 +261,7 @@ def compute_wanted(conn, cfg, tv, qbit_hits: dict, progress):
         (hid,),
     ))
     ignores = list(conn.execute("SELECT * FROM ignores"))
+    prev = {(r["show_id"], r["season"], r["episode"]): dict(r) for r in conn.execute("SELECT * FROM wanted")}
     conn.execute("DELETE FROM wanted")
     first_ts = datetime.now(timezone.utc).timestamp()
     n_eps = 0
@@ -255,7 +284,23 @@ def compute_wanted(conn, cfg, tv, qbit_hits: dict, progress):
         if not tid:
             continue
         done_tids.add(int(tid))
-        official = official_from_tvmaze_eps(tv.episodes(int(tid)))
+        eps, eps_ok = _eps_checked(tv, tid)
+        if not eps_ok:
+            # TVmaze couldn't be read: keep this show's list as it was rather than emptying it,
+            # minus anything the library read just now says is owned.
+            mine = [(k, row) for k, row in prev.items() if k[0] == s["id"] and not ignored(ignores, s, k[1], k[2])]
+            # Without the full episode list, only an exact season/episode match counts as owned
+            # (matching by title or airdate could pin one episode's file on another).
+            owned_nums = {(int(r["season"]), int(r["episode"])) for r in showlink.owned_rows_for(conn, s)
+                          if r["season"] is not None and r["episode"] is not None}
+            for k, row in mine:
+                if (int(k[1]), int(k[2])) not in owned_nums:
+                    cols = list(row)
+                    conn.execute(f"INSERT OR REPLACE INTO wanted ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                 [row[c] for c in cols])
+                    n_eps += 1
+            continue
+        official = official_from_tvmaze_eps(eps)
         window = []
         for e in official:
             d = parse_date(e.get("airdate"))
@@ -277,11 +322,13 @@ def compute_wanted(conn, cfg, tv, qbit_hits: dict, progress):
             key = (s["id"], e["season"], e["number"])
             pack = (s["id"], e["season"], 0)
             allpack = (s["id"], -1, 0)
-            # Exact episode first, then its season pack, then a Complete pack.
-            hit = next((qbit_hits[k] for k in (key, pack, allpack) if k in qbit_hits), None)
-            if isinstance(hit, str):            # older callers: a finished torrent's name
-                hit = {"kind": "done", "name": hit, "progress": 1.0}
-            if hit:
+            hit = _best_hit(qbit_hits, (key, pack, allpack)) if qbit_hits is not None else None
+            old = prev.get(key) if qbit_hits is None else None
+            if old:
+                downloaded, tname, qstate, qprog = (old["downloaded"] or 0, old["torrent_name"],
+                                                    old["qstate"] or "", float(old["qprogress"] or 0))
+                q_times = (int(old["q_added"] or 0), int(old["q_completed"] or 0), int(old["q_activity"] or 0))
+            elif hit:
                 tname = hit.get("name")
                 q_times = (int(hit.get("added_on") or 0), int(hit.get("completion_on") or 0), int(hit.get("last_activity") or 0))
                 if hit.get("kind") == "done":
@@ -341,23 +388,28 @@ def compute_extras(conn, tv, show_ids=None, today=None):
     q = """SELECT s.* FROM shows s JOIN picks p ON p.show_id = s.id
            WHERE p.user_id = ? AND p.track = 1 AND s.tvmaze_id IS NOT NULL"""
     tracked = list(conn.execute(q, (hid,)))
+    tables = ("upcoming", "show_seasons", "season_status")
     if show_ids is not None:
         wanted_ids = {int(x) for x in show_ids}
         tracked = [s for s in tracked if s["id"] in wanted_ids]
-        for sid in wanted_ids:
-            conn.execute("DELETE FROM upcoming WHERE show_id = ?", (sid,))
-            conn.execute("DELETE FROM show_seasons WHERE show_id = ?", (sid,))
+        stale = wanted_ids
     else:
-        conn.execute("DELETE FROM upcoming")
-        conn.execute("DELETE FROM show_seasons")
-        conn.execute("DELETE FROM season_status")
-    if show_ids is not None:
-        for sid in {int(x) for x in show_ids}:
-            conn.execute("DELETE FROM season_status WHERE show_id = ?", (sid,))
+        stale = set()
+        for t in tables:
+            stale |= {r[0] for r in conn.execute(f"SELECT DISTINCT show_id FROM {t}")}
+    # Shows no longer tracked lose their rows now; tracked ones only once fresh data is in hand.
+    keep = {s["id"] for s in tracked}
+    for sid in stale - keep:
+        for t in tables:
+            conn.execute(f"DELETE FROM {t} WHERE show_id = ?", (sid,))
     ignores = list(conn.execute("SELECT * FROM ignores"))
     for s in tracked:
         tid = int(s["tvmaze_id"])
-        eps = tv.episodes(tid) or []
+        eps, eps_ok = _eps_checked(tv, tid)
+        if not eps_ok:
+            continue  # TVmaze couldn't be read: keep what this show had
+        for t in tables:
+            conn.execute(f"DELETE FROM {t} WHERE show_id = ?", (s["id"],))
         seasons = tv.seasons(tid) or []
         fin = finale_map(eps, seasons, s["tvmaze_status"] or "")
         prem = {int(se["number"]): (se.get("premiereDate") or "") for se in seasons if se.get("number") is not None}
@@ -553,7 +605,17 @@ def recent_payload(conn, days: int = 7, today=None) -> list:
     return out
 
 
+_EXPORT_LOCK = threading.RLock()
+
+
 def write_exports(conn, cfg):
+    """Rewrite the export files. One at a time, reading the data inside the lock, so an older
+    render can never finish last and replace newer output."""
+    with _EXPORT_LOCK:
+        return _write_exports(conn, cfg)
+
+
+def _write_exports(conn, cfg):
     wanted_rows = wanted_payload(conn)
     lines = [
         "Wanted — missing aired episodes for tracked shows",
@@ -902,6 +964,12 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
         with db() as conn:
             by_rk = upsert_shows(conn, plex_shows, plex_eps)
             store_owned(conn, by_rk, plex_eps)
+            if plex_shows and not warning:
+                # A complete library read: shows that left the library are no longer "in Plex"
+                # (their row, tracking and history stay, so a later return picks them up again).
+                for r in conn.execute("SELECT id, plex_rating_key FROM shows WHERE in_plex = 1").fetchall():
+                    if r["plex_rating_key"] not in by_rk:
+                        conn.execute("UPDATE shows SET in_plex = 0 WHERE id = ?", (r["id"],))
             STATE.set(shows=conn.execute("SELECT COUNT(*) c FROM shows WHERE in_plex=1").fetchone()["c"])
             if warning:
                 meta_set(conn, "library_warning", warning)
@@ -928,11 +996,14 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
         if cfg.downloads_active() if hasattr(cfg, "downloads_active") else (not cfg.no_qbit and cfg.qbit_enabled):
             from . import downloaders
             progress(f"Reading downloads from {downloaders.label(cfg)}…")
-            items = downloaders.list_items(cfg)
-            with db() as conn:
-                shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
-            files = {(it.get("hash") or ""): it.get("_files") for it in items if it.get("_files")}
-            qbit_hits = qbit.build_hits(items, shows, files)
+            items, read_ok = downloaders.list_items_checked(cfg)
+            if read_ok:
+                with db() as conn:
+                    shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
+                files = {(it.get("hash") or ""): it.get("_files") for it in items if it.get("_files")}
+                qbit_hits = qbit.build_hits(items, shows, files)
+            else:
+                qbit_hits = None   # couldn't read the client: keep each episode's last known status
 
         with db() as conn:
             n_eps = compute_wanted(conn, cfg, tv, qbit_hits, progress)
@@ -956,13 +1027,12 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
             meta_set(conn, "last_refresh", last)
             meta_set(conn, "last_refresh_epoch", str(datetime.now(timezone.utc).timestamp()))
             STATE.set(
-                running=False, message="", last_refresh=last,
+                last_refresh=last,
                 shows=conn.execute("SELECT COUNT(*) c FROM shows").fetchone()["c"],
                 tracked=tracked, wanted_shows=wanted_shows,
                 wanted_episodes=n_eps, downloaded=downloaded,
             )
             write_exports(conn, cfg)
-            counts = STATE.snapshot()
         enrich_airing_fields(cfg, tv, progress)
         try:
             from . import streaming
@@ -989,7 +1059,11 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
                         write_exports(conn, cfg)
         except Exception:
             traceback.print_exc()
-        STATE.set(message="")
+        # Only now is everything the page shows saved: say "done" (and bump the revision).
+        with STATE.lock:
+            STATE.rev += 1
+        STATE.set(running=False, message="")
+        counts = STATE.snapshot()
         return counts
     except Exception as e:
         STATE.set(running=False, error=type(e).__name__, message=f"Refresh failed: {str(e) if isinstance(e, RuntimeError) else type(e).__name__}")
@@ -1087,7 +1161,7 @@ def add_tvmaze_show(cfg, tv, tvmaze_id: int, user_id: int = 1, track: bool = Tru
         )
         if track:
             _clear_dontcare_conn(conn, tvmaze_id=int(tvmaze_id), show_id=show_id)
-        compute_wanted(conn, cfg, tv, {}, lambda m, **k: None)
+        compute_wanted(conn, cfg, tv, None, lambda m, **k: None)
         try:
             compute_extras(conn, tv, show_ids=[show_id])
         except Exception:
@@ -1107,7 +1181,7 @@ def set_track(cfg, tv, show_id: int, track: bool, user_id: int = 1):
         )
         if track:
             _clear_dontcare_conn(conn, show_id=show_id)
-        compute_wanted(conn, cfg, tv, {}, lambda m, **k: None)
+        compute_wanted(conn, cfg, tv, None, lambda m, **k: None)
         try:
             compute_extras(conn, tv, show_ids=[show_id])
         except Exception:
@@ -1175,22 +1249,52 @@ def add_ignores_batch(cfg, items: list, user_id: int = 1) -> dict:
 
 
 def undo_ignores_batch(cfg, token: str) -> dict:
+    token = str(token or "")
     with _IGNORE_LOCK:
-        snap = _IGNORE_UNDO.pop(str(token or ""), None)
+        snap = _IGNORE_UNDO.pop(token, None)   # reserved while this undo runs
     if not snap:
         return {"ok": False, "error": "That can’t be undone any more. The episodes come back if you remove them from ignored and refresh."}
-    with db() as conn:
-        q = ",".join("?" * len(snap["ids"])) or "NULL"
-        conn.execute(f"DELETE FROM ignores WHERE id IN ({q})", snap["ids"])
-        for r in snap["rows"]:
-            conn.execute(
-                """INSERT OR REPLACE INTO wanted (show_id, season, episode, name, airdate, downloaded, torrent_name, qstate, qprogress)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (r["show_id"], r["season"], r["episode"], r.get("name"), r.get("airdate"),
-                 r.get("downloaded") or 0, r.get("torrent_name"), r.get("qstate") or "", r.get("qprogress") or 0),
-            )
-        write_exports(conn, cfg)
-    return {"ok": True, "restored": len(snap["rows"])}
+    try:
+        restored = 0
+        with db() as conn:
+            q = ",".join("?" * len(snap["ids"])) or "NULL"
+            conn.execute(f"DELETE FROM ignores WHERE id IN ({q})", snap["ids"])
+            hid = household_uid(conn)
+            ignores = list(conn.execute("SELECT * FROM ignores"))
+            # Which saved rows may come back (still tracked, not covered by another ignore), per show.
+            by_show = {}
+            for r in snap["rows"]:
+                show = conn.execute("SELECT * FROM shows WHERE id=?", (r["show_id"],)).fetchone()
+                if not show:
+                    continue
+                pick = conn.execute("SELECT track FROM picks WHERE user_id=? AND show_id=?", (hid, show["id"])).fetchone()
+                if not pick or not pick["track"] or ignored(ignores, show, r["season"], r["episode"]):
+                    continue   # no longer tracked, or another ignore still covers it
+                by_show.setdefault(show["id"], (show, []))[1].append(r)
+            for sid, (show, rows) in by_show.items():
+                # These episodes were missing at the last refresh. Without the show's full episode
+                # list here, only an exact season/episode match in the library counts as owned
+                # (a title or airdate match could pin another episode's file on this one).
+                owned_nums = {(int(o["season"]), int(o["episode"])) for o in showlink.owned_rows_for(conn, show)
+                              if o["season"] is not None and o["episode"] is not None}
+                for r in rows:
+                    if (int(r["season"]), int(r["episode"])) in owned_nums:
+                        continue   # it's in the library now
+                    conn.execute(
+                        """INSERT OR REPLACE INTO wanted (show_id, season, episode, name, airdate, downloaded, torrent_name,
+                           qstate, qprogress, q_added, q_completed, q_activity)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (r["show_id"], r["season"], r["episode"], r.get("name"), r.get("airdate"),
+                         r.get("downloaded") or 0, r.get("torrent_name"), r.get("qstate") or "", r.get("qprogress") or 0,
+                         r.get("q_added") or 0, r.get("q_completed") or 0, r.get("q_activity") or 0),
+                    )
+                    restored += 1
+            write_exports(conn, cfg)
+    except BaseException:
+        with _IGNORE_LOCK:
+            _IGNORE_UNDO[token] = snap   # nothing was saved: let them try again
+        raise
+    return {"ok": True, "restored": restored}
 
 
 def cache_poster(cfg, show_id: int):
@@ -1401,7 +1505,7 @@ def set_dontcare(cfg, tv, tvmaze_id=None, show_id=None, title="", network="", is
                 (hid, show_id, "Me"),
             )
         if was_tracked:
-            compute_wanted(conn, cfg, tv, {}, lambda m, **k: None)
+            compute_wanted(conn, cfg, tv, None, lambda m, **k: None)
             write_exports(conn, cfg)
     return {"key": key, "tvmaze_id": tvmaze_id, "show_id": show_id, "was_tracked": was_tracked}
 

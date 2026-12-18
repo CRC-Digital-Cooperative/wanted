@@ -92,8 +92,30 @@ def stop() -> None:
 atexit.register(stop)
 
 
+# One Settings save at a time: stop/start of the publishers and the port-80 listener
+# happen as one step, so overlapping saves can't leave a second, untracked set running.
+_LIFECYCLE = threading.RLock()
+
+
+def _end_procs(procs) -> None:
+    for p in procs:
+        try:
+            p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
 def start(port: int) -> dict:
     """Announce wanted.local -> this PC's LAN IP, and the web page as an _http._tcp service."""
+    with _LIFECYCLE:
+        return _start(port)
+
+
+def _start(port: int) -> dict:
     stop()
     ip = lan_ip()
     with _lock:
@@ -106,11 +128,13 @@ def start(port: int) -> dict:
         if av:
             addr_cmd, svc_cmd = av
             try:
+                _state["procs"] = []   # each publisher is recorded as soon as it starts
                 pa = subprocess.Popen(addr_cmd + [NAME, ip], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                       start_new_session=True)
+                _state["procs"].append(pa)
                 ps = subprocess.Popen(svc_cmd + ["Wanted", "_http._tcp", str(port), "path=/"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
-                _state["procs"] = [pa, ps]
+                _state["procs"].append(ps)
                 time.sleep(0.6)
                 dead = [p for p in (pa, ps) if p.poll() is not None]
                 if dead:
@@ -132,8 +156,11 @@ def start(port: int) -> dict:
                     _state["method"] = "avahi"
                     return status_locked()
             except Exception as e:
+                _end_procs(_state["procs"])   # don't leave a half-started pair behind
+                _state["procs"] = []
                 _state["error"] = f"avahi-publish failed to start ({type(e).__name__})."
         if _zeroconf_ok():
+            zc = None
             try:
                 from zeroconf import ServiceInfo, Zeroconf
                 zc = Zeroconf()
@@ -143,6 +170,11 @@ def start(port: int) -> dict:
                 _state.update(zc=zc, zc_info=[info], method="zeroconf", error="")
                 return status_locked()
             except Exception as e:
+                if zc is not None:
+                    try:
+                        zc.close()
+                    except Exception:
+                        pass
                 _state["error"] = f"zeroconf couldn’t publish the name ({type(e).__name__})."
         if not _state["error"]:
             _state["error"] = "needs_setup"
@@ -226,6 +258,11 @@ def stop_port80() -> None:
 
 def apply(cfg, handler_cls=None, attach=None) -> dict:
     """Start or stop everything to match config (called at startup and after saving Settings)."""
+    with _LIFECYCLE:
+        return _apply(cfg, handler_cls, attach)
+
+
+def _apply(cfg, handler_cls=None, attach=None) -> dict:
     running = getattr(cfg, "running", {}) or {}
     host = running.get("host") or cfg.host
     lan = host in ("0.0.0.0", "")

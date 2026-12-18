@@ -5,6 +5,7 @@ previous file, and leave both at mode 600. Values are never logged.
 """
 from __future__ import annotations
 
+import configparser
 import os
 import re
 import shutil
@@ -13,7 +14,8 @@ import threading
 from pathlib import Path
 
 LOCK = threading.Lock()
-SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+# Same header rule as ConfigParser: "[name]" at the start, anything after the "]" is ignored.
+SECTION_RE = re.compile(r"^\[(.+)\]")
 KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*[=:]")
 
 
@@ -39,6 +41,7 @@ def apply_updates(text: str, updates: dict) -> str:
     out = []
     cur = None
     skip_cont = False
+    skip_indent = 0
     sec_last_idx = {}  # section -> index in out of last non-blank line
 
     def flush_section(sec):
@@ -50,9 +53,16 @@ def apply_updates(text: str, updates: dict) -> str:
         out[idx + 1:idx + 1] = add
         pending[sec] = {}
 
+    key_indent = None  # indent of the last key line in this section (deeper lines continue its value)
     for line in lines:
-        m = SECTION_RE.match(line)
+        indent = len(line) - len(line.lstrip())
+        # Like ConfigParser: a header may be indented, unless it's deeper than the key above it
+        # (then it's part of that key's value).
+        m = SECTION_RE.match(line.strip())
+        if m and key_indent is not None and indent > key_indent:
+            m = None
         if m:
+            key_indent = None
             flush_section(cur)
             cur = m.group(1).strip().lower()
             skip_cont = False
@@ -60,15 +70,19 @@ def apply_updates(text: str, updates: dict) -> str:
             sec_last_idx[cur] = len(out) - 1
             continue
         if skip_cont:
-            # continuation lines of a value we replaced
-            if line[:1] in (" ", "\t") and line.strip():
+            # continuation lines of a value we replaced: only lines deeper than that key
+            # (a sibling key at the same indent is kept)
+            if line.strip() and indent > skip_indent:
                 continue
             skip_cont = False
-        km = KEY_RE.match(line)
+        km = KEY_RE.match(line.strip()) if not (key_indent is not None and indent > key_indent) else None
+        if km:
+            key_indent = indent
         if cur in pending and km and km.group(1).lower() in pending[cur]:
             k, v = pending[cur].pop(km.group(1).lower())
-            out.append(_render(km.group(1), v))
+            out.append(line[:indent] + _render(km.group(1), v))   # keep the key's own indent
             skip_cont = True
+            skip_indent = indent
             sec_last_idx[cur] = len(out) - 1
             continue
         out.append(line)
@@ -84,6 +98,37 @@ def apply_updates(text: str, updates: dict) -> str:
     return "\n".join(out).rstrip("\n") + "\n"
 
 
+def _validate(text: str) -> None:
+    """Refuse to save text that config.ini's reader couldn't load."""
+    try:
+        configparser.ConfigParser(interpolation=None).read_string(text)
+    except configparser.Error as e:
+        where = f" (line {e.lineno})" if getattr(e, "lineno", None) else ""
+        raise ValueError("Settings couldn’t be saved because config.ini would no longer load"
+                         f"{where}. Nothing was changed.") from None
+
+
+def _private_copy(src: Path, dst: Path) -> None:
+    """Copy src to dst through a private temp file, so the copy is never readable by others."""
+    fd, tmp = tempfile.mkstemp(prefix=".config-bak-", suffix=".tmp", dir=str(dst.parent))
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as f, open(src, "rb") as r:
+            shutil.copyfileobj(r, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_config(path: Path, updates: dict, template: Path = None) -> None:
     path = Path(path)
     with LOCK:
@@ -94,14 +139,10 @@ def write_config(path: Path, updates: dict, template: Path = None) -> None:
         else:
             text = "# Wanted settings. Edit in the app under Settings.\n"
         new = apply_updates(text, updates)
+        _validate(new)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            bak = path.with_name(path.name + ".bak")
-            shutil.copyfile(path, bak)
-            try:
-                os.chmod(bak, 0o600)
-            except OSError:
-                pass
+            _private_copy(path, path.with_name(path.name + ".bak"))
         fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
         try:
             try:

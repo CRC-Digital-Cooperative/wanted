@@ -185,7 +185,9 @@ def find_missing(official_window: list, owned: list) -> list:
     for e in pending:
         nt = norm_title(e.get("name"))
         sn = e["season"]
-        if nt and any(r["title"] == nt and r["sn"] == sn for r in owned_recs):
+        # One owned file per episode: two different episodes that share a title ("Pilot")
+        # can't both be covered by the same file.
+        if nt and take(lambda r, nt=nt, sn=sn: r["title"] == nt and r["sn"] == sn):
             continue
         still.append(e)
     pending = still

@@ -409,11 +409,14 @@ def rematch_local(payload: dict) -> dict:
     """Refresh In Plex / Tracked badges from the local DB without calling TVmaze."""
     with db() as conn:
         by_tvmaze, by_imdb, by_tvdb = _library_maps(conn)
-    # by_imdb/tvdb unused here because rows are already keyed by tvmaze_id
+        by_id = {rec["id"]: rec for rec in list(by_tvmaze.values()) + list(by_imdb.values()) + list(by_tvdb.values())}
     rows = payload.get("shows") or []
     for r in rows:
         tid = r.get("tvmaze_id")
         local = by_tvmaze.get(int(tid)) if tid else None
+        if local is None and r.get("show_id"):
+            # Matched by IMDb/TVDB id when the list was built: keep using that library row.
+            local = by_id.get(r["show_id"])
         r["show_id"] = local["id"] if local else r.get("show_id")
         r["in_plex"] = bool(local and local["in_plex"])
         r["tracked"] = bool(local and local["track"])

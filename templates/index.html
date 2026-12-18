@@ -1143,7 +1143,7 @@
       checkServerVersion(r.headers.get("X-App-Version"));
       let data = null;
       try { data = await r.json(); } catch (e) { data = null; }
-      if (r.status === 404 && path.startsWith("/api/")) {
+      if (r.status === 404 && path.startsWith("/api/") && !(data && data.error === "gone")) {
         needRestart();
         throw new ApiErr("restart", RESTART_MSG, 404);
       }
@@ -1541,9 +1541,11 @@
           <p class="hint" style="margin-top:10px">Shows up in the Planner and your calendar feed; reminders come 15 minutes before.</p>`,
         buttons: [{ label: "Cancel" }, { label: "Plan it", primary: true, onClick: async w => {
           const start = `${$("#pl-date", w).value}T${$("#pl-time", w).value}`;
+          // The fields are this device's own date and time: send that exact moment.
+          const startTs = Math.floor(new Date(start).getTime() / 1000);
           try {
             const r = await api("/api/plan", { body: { kind: item.kind === "movie" ? "movie" : "show", ref: item.ref, title: item.title, detail: item.detail || "",
-              members, start, minutes: Number($("#pl-len", w).value) } });
+              members, start, start_ts: Number.isFinite(startTs) ? startTs : "", minutes: Number($("#pl-len", w).value) } });
             toast(`Planned: ${r.when}, ${fmtMin(Number($("#pl-len", w).value))}.`);
             planner.loaded = false; scheduleReminders(true); if (after) after();
           } catch (e) { toast(e.message); }
@@ -1562,6 +1564,7 @@
           <div class="plan-form" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             <div><label for="pf-start">From</label><input type="time" id="pf-start" value="20:00" step="300"></div>
             <div><label for="pf-end">Until</label><input type="time" id="pf-end" value="22:00" step="300"></div></div>
+          <p class="hint" style="margin:4px 0 0">Times are in Wanted’s time zone${(state.status || {}).schedule_tz ? ` (${esc(state.status.schedule_tz)})` : ""}, the same as the refresh schedule.</p>
           <div id="pf-preview" class="hint" style="margin-top:10px">Working it out…</div>`,
         buttons: [{ label: "Cancel" }, { label: "Save plan", primary: true, onClick: async w => {
           try {
@@ -1572,17 +1575,20 @@
         } }],
       });
       const w = m.wrap;
-      let t = null;
+      let t = null, seq = 0;
       const preview = () => {
         clearTimeout(t);
+        const mine = ++seq;   // any older answer still on its way is ignored
+        const box0 = $("#pf-preview", w); if (box0) box0.textContent = "Working it out…";
         t = setTimeout(async () => {
           const box = $("#pf-preview", w); if (!box) return;
           if (!days.length) { box.textContent = "Pick at least one day."; return; }
           try {
             const r = await api("/api/plan/series", { body: { show_id: showId, members, days, start: $("#pf-start", w).value, end: $("#pf-end", w).value, preview: true } });
+            if (mine !== seq) return;
             box.innerHTML = `<strong>${r.episodes} episode${r.episodes === 1 ? "" : "s"} (${fmtMin(r.minutes)})</strong> over ${r.session_count} session${r.session_count === 1 ? "" : "s"}, ${esc(r.rule)}.<br>
               Finish: <strong>${esc(r.finish)}</strong><ul class="pf-list">${r.sessions.slice(0, 4).map(s => `<li>${esc(s.when)} — ${esc(s.range)} (${esc(s.length)})</li>`).join("")}${r.session_count > 4 ? `<li>…and ${r.session_count - 4} more</li>` : ""}</ul>`;
-          } catch (e) { box.textContent = e.message; }
+          } catch (e) { if (mine === seq) box.textContent = e.message; }
         }, 200);
       };
       const syncDays = () => $$("[data-pf-day]", w).forEach(b => { const on = days.includes(Number(b.dataset.pfDay)); b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
@@ -1645,7 +1651,7 @@
           <p class="hint">Subscribe once and your phone’s own calendar reminds you, even when Wanted is closed. The link is private to you — don’t share it.</p>
           <div class="set-actions"><a class="btn btn-primary" href="${esc(webcal)}">Subscribe in Calendar</a><a class="btn" href="/api/planner.ics?members=${membersQS(members)}" download="wanted-plan.ics">Download .ics</a><button class="btn" type="button" id="pl-copyfeed">Copy link</button></div>
           <details><summary>Calendar link and help</summary><p class="feed-url"><code>${esc(feed)}</code></p>
-            <p class="hint">iPhone: tap Subscribe, or Settings → Calendar → Accounts → Add Account → Other → Add Subscribed Calendar and paste the link. Android: open Google Calendar on a computer → Other calendars → + → From URL → paste. Your phone must be able to reach Wanted (same Wi-Fi or Tailscale).</p>
+            <p class="hint">iPhone: tap Subscribe, or Settings → Calendar → Accounts → Add Account → Other → Add Subscribed Calendar and paste the link. Android: Google Calendar can’t reach a link on your home network, so install a sync app such as ICSx⁵ (free on F-Droid, paid on the Play Store), add a subscription and paste the link. Or use Download .ics for a one-time copy that doesn’t update. Your phone must be able to reach Wanted (same Wi-Fi or Tailscale).</p>
             <button class="btn small" type="button" id="pl-resetfeed">Make a new private link</button></details></div>
         ${stillHtml(d.still_watching, d.still_more, true)}
         ${d.bumped && d.bumped.length ? `<h2 class="wtw-sec">What got bumped</h2>${bumpedHtml(d.bumped).replace("<details", "<details open")}` : ""}
@@ -1655,10 +1661,10 @@
         m = m.includes(id) ? m.filter(x => x !== id) : m.concat([id]); if (!m.length) return;
         wtw.members = m; try { localStorage.setItem("wtwMembers", JSON.stringify(m)); } catch (e) {} loadPlanner();
       }));
-      $$("[data-pl-del]", box).forEach(b => b.addEventListener("click", async () => { try { await api("/api/plan/delete", { body: { id: Number(b.dataset.plDel) } }); } catch (e) { toast(e.message); return; } loadPlanner(); }));
+      $$("[data-pl-del]", box).forEach(b => b.addEventListener("click", async () => { try { await api("/api/plan/delete", { body: { id: Number(b.dataset.plDel) } }); } catch (e) { toast(e.message); return; } dropReminders({ id: Number(b.dataset.plDel) }); loadPlanner(); }));
       $$("[data-pl-delseries]", box).forEach(b => b.addEventListener("click", async () => {
         if (!(await askConfirm({ title: "Remove the whole plan?", message: "Removes every upcoming session of this plan.", okLabel: "Remove", danger: true }))) return;
-        try { await api("/api/plan/delete", { body: { series_id: Number(b.dataset.plDelseries) } }); } catch (e) { toast(e.message); return; } loadPlanner();
+        try { await api("/api/plan/delete", { body: { series_id: Number(b.dataset.plDelseries) } }); } catch (e) { toast(e.message); return; } dropReminders({ series: Number(b.dataset.plDelseries) }); loadPlanner();
       }));
       const nb = $("#pl-notify", box); if (nb) nb.addEventListener("click", enableReminders);
       const cf = $("#pl-copyfeed", box); if (cf) cf.addEventListener("click", () => copyText(feed, cf, "Copied"));
@@ -1670,6 +1676,8 @@
     }
     // Local reminders: a service worker shows the notification (needed on Android); timers run while the app is open.
     let reminderTimers = [];
+    let reminderGen = 0;                                   // bumps when plans change: older scheduling work stops
+    const droppedPlans = { ids: new Set(), series: new Set() };   // deleted plans never remind
     async function enableReminders() {
       try {
         const p = await Notification.requestPermission();
@@ -1679,27 +1687,51 @@
       } catch (e) { toast("Couldn’t turn on reminders here. Use the calendar feed."); }
       renderPlanner(); scheduleReminders(true);
     }
-    async function scheduleReminders(refetch) {
+    // Reminders always cover the signed-in person's own plans, whatever the Planner view is filtered to.
+    async function scheduleReminders() {
       if (!("Notification" in window) || !window.isSecureContext || Notification.permission !== "granted" || !state.user) return;
-      let sessions = (planner.data && planner.data.sessions) || [];
-      if (refetch || !planner.data) {
-        try { const d = await api(`/api/planner?members=${encodeURIComponent(String(state.user.id))}`); sessions = d.sessions || []; } catch (e) { return; }
-      }
-      reminderTimers.forEach(clearTimeout); reminderTimers = [];
+      const gen = ++reminderGen;
+      let sessions;
+      try { const d = await api(`/api/planner?members=${encodeURIComponent(String(state.user.id))}`); sessions = d.sessions || []; } catch (e) { return; }
       let reg = null;
       try { reg = ("serviceWorker" in navigator) ? (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register("/sw.js")) : null; } catch (e) {}
+      if (gen !== reminderGen) return;                       // a newer call (or a delete) took over
+      reminderTimers.forEach(r => clearTimeout(r.t)); reminderTimers = [];
+      const gone = s => droppedPlans.ids.has(s.id) || (s.series_id != null && droppedPlans.series.has(s.series_id));
       const now = Date.now();
       for (const s of sessions) {
         const at = s.start_ts * 1000 - 15 * 60000, delay = at - now;
         if (delay < -10 * 60000 || delay > 24 * 3600000) continue;
+        if (gone(s)) continue;
         const key = "rem:" + s.id + ":" + s.start_ts;
-        reminderTimers.push(setTimeout(() => {
-          try { if (localStorage.getItem(key)) return; localStorage.setItem(key, "1"); } catch (e) {}
+        const fire = async (tries) => {
+          if (gone(s)) return;
+          try { if (localStorage.getItem(key)) return; } catch (e) {}
           const title = `${s.title} in 15 minutes`, body = `${s.when} · ${s.length}${s.detail ? " · " + s.detail : ""}`;
-          try { if (reg) reg.showNotification(title, { body, tag: key, icon: "/icon-192.png" }); else new Notification(title, { body, tag: key }); } catch (e) {}
-        }, Math.max(0, delay)));
+          try {
+            if (reg) { await navigator.serviceWorker.ready; await reg.showNotification(title, { body, tag: key, icon: "/icon-192.png" }); }
+            else new Notification(title, { body, tag: key });
+            try { localStorage.setItem(key, "1"); } catch (e) {}   // only once it really showed
+          } catch (e) {
+            if (tries < 3 && !gone(s)) reminderTimers.push({ t: setTimeout(() => fire(tries + 1), 30000), id: s.id, series: s.series_id });
+          }
+        };
+        reminderTimers.push({ t: setTimeout(() => fire(0), Math.max(0, delay)), id: s.id, series: s.series_id });
       }
     }
+    // A removed plan's reminder goes at once, even if refetching the plan list fails.
+    function dropReminders(match) {
+      if (match.id != null) droppedPlans.ids.add(match.id);
+      if (match.series != null) droppedPlans.series.add(match.series);
+      reminderGen++;                                         // scheduling that started before the delete is dropped
+      reminderTimers = reminderTimers.filter(r => {
+        const hit = (match.id != null && r.id === match.id) || (match.series != null && r.series === match.series);
+        if (hit) clearTimeout(r.t);
+        return !hit;
+      });
+    }
+    // Plans more than a day away get picked up as they come into range.
+    setInterval(() => scheduleReminders(), 30 * 60000);
 
     // ---------- My list (watched on streaming / TV, marked by hand) ----------
     let mylist = { loaded: false, data: null, error: "", q: "", results: null, searching: false };
@@ -1746,9 +1778,16 @@
         wtw.loaded = false; loadMyList();
       }));
       $$("[data-ml-next]", box).forEach(b => b.addEventListener("click", async () => {
-        try { await api("/api/mylist/mark", { body: { id: Number(b.dataset.mlNext), season: Number(b.dataset.s), episode: Number(b.dataset.e), watched: true, members: wtwMembers() } }); }
+        const ep = { id: Number(b.dataset.mlNext), season: Number(b.dataset.s), episode: Number(b.dataset.e) };
+        let r;
+        try { r = await api("/api/mylist/mark", { body: Object.assign({ watched: true, members: wtwMembers() }, ep) }); }
         catch (e) { toast(e.message); return; }
-        toast("Marked watched.", "Undo", async () => { await api("/api/mylist/mark", { body: { id: Number(b.dataset.mlNext), season: Number(b.dataset.s), episode: Number(b.dataset.e), watched: false, members: wtwMembers() } }); loadMyList(); });
+        // Undo takes back only the marks this tap added, for the people who were picked at the time.
+        const added = (r && r.added_for) || [];
+        toast("Marked watched.", added.length ? "Undo" : null, added.length ? async () => {
+          try { await api("/api/mylist/mark", { body: Object.assign({ watched: false, members: added }, ep) }); } catch (e) { toast(e.message); return; }
+          loadMyList();
+        } : null);
         loadMyList();
       }));
       $$("[data-ml-movie]", box).forEach(b => b.addEventListener("click", async () => {
@@ -1764,7 +1803,7 @@
     }
     async function openEpisodes(id, members, after) {
       let d;
-      try { d = await api(`/api/mylist/episodes?id=${id}&members=${membersQS(members)}`); } catch (e) { toast(e.message); return; }
+      try { d = await api(`/api/mylist/episodes?id=${id}&members=${membersQS(members)}`); } catch (e) { toast(e.message); if (e.code === "gone" && after) after(); return; }
       const seasons = [...new Set(d.episodes.map(e => e.season))];
       const firstOpen = (d.episodes.find(e => e.aired && !e.watched) || d.episodes[0] || {}).season;
       const body = `<p class="hint">Tap an episode to mark it watched. “Up to here” marks it and everything before it.</p>
@@ -1775,6 +1814,7 @@
       m.wrap.querySelector(".modal").classList.add("wide");
       const mark = async (s, e, watched, through) => {
         try { await api("/api/mylist/mark", { body: { id, season: s, episode: e, watched, through, members } }); } catch (er) { toast(er.message); return; }
+        if (after) after();   // the list behind updates now, however the dialog gets closed
         m.close(-1); openEpisodes(id, members, after);
       };
       $$("[data-ep]", m.wrap).forEach(b => b.addEventListener("click", () => { const [s, e] = b.dataset.ep.split(":").map(Number); mark(s, e, b.dataset.w !== "1", false); }));
@@ -1834,6 +1874,7 @@
       state.shows = data.shows || [];
       state.wanted = data.wanted || [];
       state.status = data.status || {};
+      state.loadedRev = state.status.rev;   // which finished refresh this data came from
       state.user = data.user;
       state.dontcare = data.dontcare || [];
       state.my_requests = data.my_requests || {};
@@ -1943,7 +1984,11 @@
       } catch (e) { err.textContent = e.message; }
     }
     async function doLogout() {
-      try { await api("/api/logout", { body: {} }); } catch (e) {}
+      try { await api("/api/logout", { body: {} }); }
+      catch (e) {
+        // Only leave once the app has really signed this browser out; otherwise the cookie would still work.
+        if (e.status !== 401) { toast("Couldn’t sign out: " + e.message + " Try again."); return; }
+      }
       state.user = null;
       location.href = "/";
     }
@@ -2040,6 +2085,15 @@
       $("#req-send").addEventListener("click", sendRequest);
       $("#req-modal").addEventListener("click", ev => { if (ev.target.id === "req-modal") closeRequestModal(); });
       document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeRequestModal(); });
+      // Keep Tab inside the request dialog while it's open.
+      $("#req-modal").addEventListener("keydown", ev => {
+        if (ev.key !== "Tab") return;
+        const f = $$("button:not([disabled]), textarea, input, select, a[href]", $("#req-modal")).filter(el => el.offsetParent !== null);
+        if (!f.length) return;
+        const first = f[0], last = f[f.length - 1];
+        if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+        else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+      });
       pollTimer = setInterval(pollRefresh, 2500);
       connTimer = setInterval(() => checkConnections(), 60000);
       checkConnections();
@@ -2074,13 +2128,18 @@
       const moreActive = more.some(([v]) => v === view && v !== "rate");
       const badge = n => n > 0 ? `<span class="bbadge">${n > 999 ? "999+" : n}</span>` : "";
       const moreN = more.reduce((a, [v, , c]) => a + (v === "requests" ? countOf(c) : 0), 0);
-      nav.innerHTML = main.map(([v, label, c]) => `<button type="button" class="bitem${v === "watch" ? " bwatch" : ""}${view === v ? " on" : ""}" data-bnav="${v}" ${view === v ? 'aria-current="page"' : ""}>
+      const html = main.map(([v, label, c]) => `<button type="button" class="bitem${v === "watch" ? " bwatch" : ""}${view === v ? " on" : ""}" data-bnav="${v}" ${view === v ? 'aria-current="page"' : ""}>
           <span class="bico">${NAV_ICONS[v]}${badge(countOf(c))}</span><span class="blabel">${label}</span></button>`).join("")
         + (more.length ? `<button type="button" class="bitem${moreActive ? " on" : ""}" id="bnav-more" aria-haspopup="dialog" ${moreActive ? 'aria-current="page"' : ""}>
           <span class="bico">${NAV_ICONS.more}${badge(moreN)}</span><span class="blabel">More</span></button>` : "");
+      // Status polls call this often: leave the buttons alone when nothing changed, so keyboard focus stays put.
+      if (nav.dataset.html === html) { nav._more = more; return; }
+      const had = nav.contains(document.activeElement) ? (document.activeElement.dataset.bnav || document.activeElement.id) : "";
+      nav.innerHTML = html; nav.dataset.html = html; nav._more = more;
+      if (had) { const back = nav.querySelector(`[data-bnav="${had}"]`) || (had === "bnav-more" ? $("#bnav-more", nav) : null); if (back) back.focus(); }
       $$("[data-bnav]", nav).forEach(b => b.addEventListener("click", () => goView(b.dataset.bnav)));
       const mb = $("#bnav-more", nav);
-      if (mb) mb.addEventListener("click", () => openSheet("More", more.map(([v, label, c]) => ({
+      if (mb) mb.addEventListener("click", () => openSheet("More", (nav._more || more).map(([v, label, c]) => ({
         label, count: c ? countOf(c) : null, current: v === "rate" ? (view === "foryou" && foryou.sub === "rate") : view === v, onClick: () => goView(v) }))
         .concat(safeDonate(state.support) ? [{ label: "♥ Support this app", note: "Ko-fi", onClick: openSupport }] : [])
         .concat(safeIssues(state.feedback) ? [{ label: ISSUES_TEXT, note: "GitHub", onClick: openIssues }] : [])));
@@ -2100,7 +2159,10 @@
         document.removeEventListener("keydown", key, true);
         wrap.remove();
         if (!document.querySelector(".modal-backdrop, .sheet-backdrop")) document.body.classList.remove("modal-open");
-        try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (e) {}
+        try {
+          const back = prevFocus && prevFocus.isConnected ? prevFocus : (prevFocus && prevFocus.id ? document.getElementById(prevFocus.id) : null);
+          if (back && back.focus) back.focus();
+        } catch (e) {}
         const it = items[i]; if (it && it.onClick) it.onClick();
       };
       const key = ev => {
@@ -2277,7 +2339,8 @@
         if (st.connections && st.connections.checked_at) applyConnections(st.connections);
         else if (prevConn) state.status.connections = prevConn;
         updateStatusBar();
-        if (was && !st.running) await reload();
+        // Reload after a refresh finishes, including one that started and ended while this tab was hidden.
+        if (!st.running && (was || (st.rev != null && state.loadedRev != null && st.rev !== state.loadedRev))) await reload();
       } catch (e) {}
     }
 
@@ -3075,8 +3138,9 @@
       const [show_id, season, episode] = spec.split(":");
       try {
         await api("/api/ignore", { body: { show_id: Number(show_id), season: Number(season), episode: Number(episode) } });
-        await reload();
-      } catch (e) { banner(e.message, false); }
+      } catch (e) { banner(e.message, false); return false; }
+      await reload();
+      return true;
     }
 
     // ---------- TVmaze search ----------
@@ -3097,6 +3161,7 @@
             in_plex: !!lib.in_plex, tracked: !!lib.track, type: s.type || "",
           };
         });
+        box.dataset.searched = "1";   // so an empty answer shows "No matches." instead of "Searching…"
         renderSearch();
       } catch (e) { box.innerHTML = `<div class='note' style='padding:8px'>${esc(e.message)}</div>`; }
     }
@@ -3142,9 +3207,10 @@
     }
 
     // ---------- member requests ----------
-    let reqTarget = null;
+    let reqTarget = null, reqOpener = null;
     function openRequestModal(c) {
       reqTarget = c;
+      reqOpener = document.activeElement;
       $("#req-modal-title").textContent = "Request “" + c.title + "”";
       $("#req-modal-sub").textContent = (c.network ? c.network + ". " : "") + (state.auto
         ? "It gets tracked right away and shows up in Need to find. Add a note for the admin if you like."
@@ -3155,23 +3221,29 @@
       $("#req-modal").classList.remove("hidden");
       setTimeout(() => $("#req-note").focus(), 0);
     }
-    function closeRequestModal() { $("#req-modal").classList.add("hidden"); reqTarget = null; }
+    function closeRequestModal() {
+      if ($("#req-modal").classList.contains("hidden")) return;
+      $("#req-modal").classList.add("hidden"); reqTarget = null;
+      const back = reqOpener; reqOpener = null;
+      if (back && back.isConnected && back.focus) back.focus();
+    }
     async function sendRequest() {
       if (!reqTarget) return;
+      const target = reqTarget;   // the answer belongs to this request, even if the dialog moved on
       const btn = $("#req-send");
       const label = btn.textContent;
       btn.disabled = true;
       if (state.auto) btn.textContent = "Adding… this can take a moment";
       try {
-        const res = await api("/api/requests", { body: { tvmaze_id: Number(reqTarget.tvmaze_id), note: $("#req-note").value.trim() } });
+        const res = await api("/api/requests", { body: { tvmaze_id: Number(target.tvmaze_id), note: $("#req-note").value.trim() } });
         state.my_requests = (res && res.my_requests) || state.my_requests;
-        const title = reqTarget.title;
-        closeRequestModal();
+        const title = target.title;
+        if (reqTarget === target) closeRequestModal();
         toast(state.auto ? `Added “${title}”. It’s tracked and will show in Need to find.` : `Requested “${title}”. The admin will see it.`);
         renderShows(); renderSearch(); updateCounts();
         loadMyRequests();
         if (state.auto) await reload();
-      } catch (e) { $("#req-err").textContent = e.message; }
+      } catch (e) { if (reqTarget === target) $("#req-err").textContent = e.message; else toast(e.message); }
       finally { btn.disabled = false; btn.textContent = label; }
     }
     async function loadMyRequests() {
@@ -3725,8 +3797,9 @@
       }));
       $$("[data-ignore-air]", box).forEach(b => b.addEventListener("click", async () => {
         b.disabled = true;
-        await ignoreEp(b.dataset.ignoreAir);   // same ignore list as Need to find
-        toast("Ignored. It won’t show in Need to find.");
+        // same ignore list as Need to find; only say so once it really saved
+        if (await ignoreEp(b.dataset.ignoreAir)) toast("Ignored. It won’t show in Need to find.");
+        else b.disabled = false;
       }));
     }
 
@@ -4228,7 +4301,7 @@
         ${privacyCard(d.privacy)}
         ${aboutCard(d.about || {})}`;
       $$("[data-replace]", box).forEach(b => b.addEventListener("click", () => { settings.replace[b.dataset.replace] = true; renderSettings(); setTimeout(() => { const i = $(`#set-${b.dataset.replace}-secret`); if (i) i.focus(); }, 0); }));
-      $$("[data-cancel-replace]", box).forEach(b => b.addEventListener("click", () => { settings.replace[b.dataset.cancelReplace] = false; renderSettings(); }));
+      $$("[data-cancel-replace]", box).forEach(b => b.addEventListener("click", () => { settings.replace[b.dataset.cancelReplace] = false; delete settings.dirty[`set-${b.dataset.cancelReplace}-secret`]; renderSettings(); }));
       $$("[data-remove]", box).forEach(b => b.addEventListener("click", () => removeSecret(b.dataset.remove, b)));
       $$("[data-test]", box).forEach(b => b.addEventListener("click", () => testSection(b.dataset.test)));
       $$("[data-save]", box).forEach(b => b.addEventListener("click", () => saveSection(b.dataset.save, b)));
@@ -4435,7 +4508,7 @@
           <div id="set-import_ratings">
           <h4 class="set-sub">Import ratings</h4>
           <label class="check"><input type="checkbox" id="set-import-on" ${ri.on ? "checked" : ""}> Read star ratings from ${esc(ri.source)} for each linked person (read-only — Wanted never writes ratings back)</label>
-          <p class="hint">Imported ratings show as “from ${esc(ri.source)}” and feed For You and What to watch. A rating someone makes in Wanted always wins. ${ri.source === "Plex" ? "Plex only shares the server owner’s ratings with this app, so they go to the person linked to the owner’s account (or the admin)." : "Each person linked to a Jellyfin user gets that user’s ratings; favourites count as 5 stars."}</p>
+          <p class="hint">Imported ratings show as “from ${esc(ri.source)}” and feed For You and What to watch. A rating someone makes in Wanted always wins. ${/*KEEP-PLEX*/ri.source === "Plex"/*END-KEEP-PLEX*/ ? "Plex only shares the server owner’s ratings with this app, so they go to the person linked to the owner’s account (or the admin)." : "Each person linked to a Jellyfin user gets that user’s ratings; favourites count as 5 stars."}</p>
           <div class="set-actions"><button class="btn btn-primary" data-save="import_ratings" type="button">Save</button></div>
           ${statusLine("import_ratings")}
           </div>
@@ -4572,7 +4645,7 @@
         }
         if (sec === "streaming") { streamingCat = null; wtw.loaded = false; }
         if ((sec === "plex" || sec === "jellyfin") && sec !== backendBefore) {
-          toast(`Switched to ${sec === "plex" ? "Plex" : "Jellyfin"}. Reloading… then press Refresh to read the library.`);
+          toast(`Switched to ${/*KEEP-PLEX*/sec === "plex" ? "Plex" : "Jellyfin"/*END-KEEP-PLEX*/}. Reloading… then press Refresh to read the library.`);
           setTimeout(() => location.reload(), 1400);
           return;
         }

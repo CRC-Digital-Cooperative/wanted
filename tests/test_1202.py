@@ -32,15 +32,48 @@ def cfg_from(text: str):
     return c
 
 
+SECRET_ENV = ("PLEX_TOKEN", "TMDB_TOKEN", "JELLYFIN_API_KEY", "QBIT_PASSWORD", "SABNZBD_API_KEY",
+              "TRANSMISSION_PASSWORD", "DELUGE_PASSWORD", "SABNZBD_PASSWORD", "NZBGET_PASSWORD")
+
+
 def clean_env():
-    for k in ("PLEX_TOKEN", "TMDB_TOKEN", "JELLYFIN_API_KEY", "QBIT_PASSWORD", "SABNZBD_API_KEY",
-              "TRANSMISSION_PASSWORD", "DELUGE_PASSWORD", "SABNZBD_PASSWORD", "NZBGET_PASSWORD"):
+    for k in SECRET_ENV:
         os.environ.pop(k, None)
 
 
 # ---------------------------------------------------------------------------
 # a tiny local mock server for the download clients (127.0.0.1 only)
 # ---------------------------------------------------------------------------
+
+def wait_until_up(cls, path):
+    """Wait for the test app to answer; if it never does, stop it and fail setup with its log."""
+    for _ in range(150):
+        if cls.proc.poll() is not None:
+            break
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{cls.port}{path}", timeout=1).read()
+            return
+        except Exception:
+            time.sleep(0.1)
+    cls.log.flush()
+    cls.log.seek(0)
+    tail = cls.log.read()[-3000:]
+    cls.tearDownClass()
+    raise RuntimeError("The test copy of Wanted didn't start:\n" + tail)
+
+
+def keep_env(test, keys):
+    """Put these environment variables back the way they were when the test ends."""
+    saved = {k: os.environ.get(k) for k in keys}
+
+    def restore():
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    test.addCleanup(restore)
+
 class Mock(BaseHTTPRequestHandler):
     seen = []
     tr_session = "sess-123"
@@ -116,6 +149,7 @@ class MockServer:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        keep_env(self, SECRET_ENV)
         clean_env()
         self._active = H._ACTIVE_CFG
         H._ACTIVE_CFG = None
@@ -284,24 +318,19 @@ class ServerSecretsTest(unittest.TestCase):
         s.close()
         f = cls.FAKES
         (t / "config.ini").write_text(
-            f"[server]\nhost = 127.0.0.1\nport = {cls.port}\ndaily_refresh = false\ndonate_url = https://evil.example/pay\n"
+            f"[server]\nhost = 127.0.0.1\nport = {cls.port}\ndonate_url = https://evil.example/pay\n"
             f"[plex]\nurl = http://127.0.0.1:9\ntoken = {f['plex']}\n"
             f"[jellyfin]\nurl = http://127.0.0.1:9\napi_key = {f['jf']}\n"
             f"[qbittorrent]\nenabled = true\nurl = http://127.0.0.1:9\npassword = {f['qb']}\n"
             f"[sabnzbd]\nurl = http://127.0.0.1:9\napi_key = {f['sab']}\n"
             f"[transmission]\nurl = http://127.0.0.1:9\npassword = {f['tr']}\n"
-            f"[tmdb]\napi_key = {f['tmdb']}\n[schedule]\ndaily_refresh = false\n", encoding="utf-8")
+            f"[tmdb]\napi_key = {f['tmdb']}\n[refresh]\ndaily_refresh = off\n", encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if k not in ("PLEX_TOKEN", "TMDB_TOKEN")}
         env["WANTED_DATA_DIR"] = str(t / "data")
         cls.log = open(t / "out.log", "w+")
         cls.proc = subprocess.Popen([sys.executable, str(ROOT / "plex_wanted.py"), "--config", str(t / "config.ini")],
                                     cwd=str(ROOT), env=env, stdout=cls.log, stderr=subprocess.STDOUT)
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/api/status", timeout=1).read()
-                break
-            except Exception:
-                time.sleep(0.1)
+        wait_until_up(cls, "/api/status")
 
     @classmethod
     def tearDownClass(cls):
@@ -322,9 +351,12 @@ class ServerSecretsTest(unittest.TestCase):
 
     def test_no_secrets_anywhere(self):
         bodies = []
-        for p in ("/", "/api/settings", "/api/bootstrap", "/api/status", "/api/health", "/nope", "/api/nope",
-                  "/api/movies", "/api/watch"):
+        expect = {"/": 200, "/api/settings": 200, "/api/bootstrap": 200, "/api/status": 200, "/api/health": 404,
+                  "/nope": 404, "/api/nope": 404, "/api/movies": 200, "/api/watch": 200}
+        for p, want in expect.items():
             code, headers, body = self.get(p)
+            # A generic error page would trivially contain no secrets, so check each answer is the real one first.
+            self.assertEqual(code, want, f"{p} answered {code}: {body[:200]}")
             bodies.append(body + json.dumps(headers))
         self.log.flush()
         bodies.append(Path(self.log.name).read_text())

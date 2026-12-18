@@ -107,7 +107,9 @@ def slot_on(day_local: datetime, hour: int, minute: int) -> datetime:
 
 def last_and_next_slot(now: datetime, hour: int, minute: int):
     today = slot_on(now, hour, minute)
-    if now < today:
+    # Compare instants, not wall times: in the repeated hour after DST ends, the second
+    # 01:10 comes after the first 01:30 even though it reads earlier.
+    if now.timestamp() < today.timestamp():
         return slot_on(now - timedelta(days=1), hour, minute), today
     return today, slot_on(now + timedelta(days=1), hour, minute)
 
@@ -147,13 +149,13 @@ def should_catch_up(hm, tz, now=None, last_done=None) -> bool:
         return False
     now = now_in_tz(tz, now)
     last_s, next_s = last_and_next_slot(now, hm[0], hm[1])
-    if next_s - now <= CATCHUP_LEAD:
+    if next_s.timestamp() - now.timestamp() <= CATCHUP_LEAD.total_seconds():
         return False
     if last_done is None:
         return True
     if last_done.tzinfo is None:
         last_done = last_done.replace(tzinfo=tz)
-    return last_done.astimezone(tz) < last_s
+    return last_done.timestamp() < last_s.timestamp()
 
 
 def daily_already_done(hm, tz, now=None, last_done=None) -> bool:
@@ -163,7 +165,7 @@ def daily_already_done(hm, tz, now=None, last_done=None) -> bool:
     last_s, _ = last_and_next_slot(now, hm[0], hm[1])
     if last_done.tzinfo is None:
         last_done = last_done.replace(tzinfo=tz)
-    return last_done.astimezone(tz) >= last_s
+    return last_done.timestamp() >= last_s.timestamp()
 
 
 def next_auto(cfg, now=None):
@@ -185,16 +187,14 @@ def next_auto(cfg, now=None):
             nxt_i = now + timedelta(hours=interval)
         else:
             nxt_i = nxt_i.astimezone(tz) if nxt_i.tzinfo else nxt_i.replace(tzinfo=tz)
-        # If that interval tick is within an hour after the last daily slot
-        # (and daily is on), push it out.
-        if hm:
-            last_s, next_s = last_and_next_slot(now, hm[0], hm[1])
-            # After today's daily (or just after last_s), skip interval until +1h
-            bound = last_s + INTERVAL_SKIP_AFTER_DAILY
-            if last_s <= nxt_i < bound:
+        # The worker skips an interval tick within an hour after a daily refresh *finished*;
+        # show the same time here (nothing is pushed out when no daily refresh ran).
+        with STATE.lock:
+            last_daily = STATE.last_daily_at
+        if hm and last_daily:
+            bound = datetime.fromtimestamp(last_daily, tz=timezone.utc).astimezone(tz) + INTERVAL_SKIP_AFTER_DAILY
+            if nxt_i.timestamp() < bound.timestamp():
                 nxt_i = bound
-            # Don't advertise an interval time that's after the upcoming daily
-            # if daily is sooner — daily will be the next one anyway.
         candidates.append(nxt_i)
     if not candidates:
         return None, ""
@@ -296,21 +296,26 @@ def start_scheduler(cfg, tv, poll_seconds: float = 15.0):
         raw, hm, tz_name, tz, named, interval, abbrev = current
         last_slot_done = None
         last_done = last_refresh_dt(tz)
+        start = now_in_tz(tz)   # one clock reading for every startup decision
         if not _media_ready(cfg):
             log_info("The media server isn't set up yet; automatic refresh waits until it is set in Settings.")
             if hm:
-                last_slot_done = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])[0]
-        elif should_catch_up(hm, tz, last_done=last_done):
-            last_s, _ = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])
+                last_slot_done = last_and_next_slot(start, hm[0], hm[1])[0]
+        elif should_catch_up(hm, tz, now=start, last_done=last_done):
+            last_s, _ = last_and_next_slot(start, hm[0], hm[1])
             log_info(
                 "Catch-up refresh: the last refresh was before the %s slot.",
                 format_when(last_s, abbrev),
             )
             if _run_refresh(cfg, tv, "catch-up"):
                 last_slot_done = last_s
-        elif hm and last_done and daily_already_done(hm, tz, last_done=last_done):
-            last_s, _ = last_and_next_slot(now_in_tz(tz), hm[0], hm[1])
+        elif hm and last_done and daily_already_done(hm, tz, now=start, last_done=last_done):
+            last_s, _ = last_and_next_slot(start, hm[0], hm[1])
             last_slot_done = last_s
+        elif hm:
+            # Catch-up was skipped on purpose (the next daily run is close): don't let the
+            # first tick run the missed slot early. The upcoming slot still runs.
+            last_slot_done = last_and_next_slot(start, hm[0], hm[1])[0]
 
         while True:
             time.sleep(max(1.0, float(poll_seconds)))
@@ -326,9 +331,9 @@ def start_scheduler(cfg, tv, poll_seconds: float = 15.0):
                 last_s, next_s = last_and_next_slot(now, hm[0], hm[1])
                 with STATE.lock:
                     STATE.next_daily = next_s
-                if now >= last_s and last_slot_done != last_s:
+                if now.timestamp() >= last_s.timestamp() and last_slot_done != last_s:
                     last_done = last_refresh_dt(tz)
-                    if last_done and last_done.astimezone(tz) >= last_s:
+                    if last_done and last_done.timestamp() >= last_s.timestamp():
                         last_slot_done = last_s
                     else:
                         if _run_refresh(cfg, tv, "daily"):

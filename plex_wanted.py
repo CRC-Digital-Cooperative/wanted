@@ -9,6 +9,7 @@ Never adds, deletes, pauses, or searches for downloads.
 from __future__ import annotations
 
 import argparse
+import configparser
 import sys
 from pathlib import Path
 
@@ -67,7 +68,14 @@ def main(argv=None):
         sys.stderr.write(
             f"No config file yet at {cfg_path}. Open the app and finish setup under Settings.\n"
         )
-    cfg = Config(cfg_path)
+    try:
+        cfg = Config(cfg_path)
+    except configparser.Error as e:
+        # Don't print the parser's message: it quotes the bad line, which could be a pasted secret.
+        where = f" near line {e.lineno}" if getattr(e, "lineno", None) else ""
+        sys.stderr.write(f"{cfg_path} couldn't be read{where}. Fix that line (or restore "
+                         f"{cfg_path.name}.bak) and start Wanted again.\n")
+        return 2
     holder["cfg"] = cfg
     register_config(cfg)
     if args.no_qbit:
@@ -124,7 +132,10 @@ def main(argv=None):
             for s in rest:
                 print(f"{s['title']}: {s['range']}", flush=True)
         if not wanted:
-            print("No missing episodes for tracked shows.", flush=True)
+            if args.show_filter:
+                print(f"No tracked shows matching “{args.show_filter}” have missing episodes.", flush=True)
+            else:
+                print("No missing episodes for tracked shows.", flush=True)
         print(f"\nWrote {DATA_DIR / 'wanted.txt'} and {DATA_DIR / 'wanted.csv'}", flush=True)
         if args.refresh and not args.serve:
             return 0

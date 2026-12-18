@@ -65,7 +65,8 @@ def _series_preview(cfg, members: list, show_id: int, days, start: str, end: str
     if i is None or not eps:
         raise ValueError("Nothing left to plan: everyone picked is caught up.")
     rest = eps[i:]
-    busy = [(x["start_ts"], x["start_ts"] + x["minutes"] * 60) for x in P.sessions_for(members, since=time.time())]
+    busy = [(x["start_ts"], x["start_ts"] + x["minutes"] * 60)
+            for x in P.sessions_for(members, since=time.time(), limit=None)]
     plan = P.schedule_series(rest, days, start, end, datetime.now(tz), busy=busy)
     return title, rest, plan
 
@@ -169,8 +170,9 @@ def handle_get(h, path: str, qs: dict) -> bool:
         with db() as conn:
             t = conn.execute("SELECT * FROM my_titles WHERE id = ?", (mid,)).fetchone()
             if not t:
-                h.send_empty(404)
-                return True
+                # A normal "it's gone" answer, so the page reloads its list instead of asking for a restart.
+                from .server import ApiError
+                raise ApiError("gone", 404, "That title was removed. Reloading the list.")
             rows = conn.execute("SELECT season, episode, title, airdate, airstamp, minutes FROM my_episodes WHERE my_id = ? "
                                 "ORDER BY season, episode", (mid,)).fetchall()
             w = {}
@@ -217,7 +219,14 @@ def handle_post(h, path: str, body: dict) -> bool:
     if path == "/api/plan":
         user = h.require_user()
         tz = P.tzinfo(cfg)
-        start = P.parse_local(str(body.get("start") or ""), tz)
+        if body.get("start_ts") not in (None, ""):
+            # The page sends the exact moment picked on the device, so its time zone can't shift it.
+            try:
+                start = datetime.fromtimestamp(int(float(body["start_ts"])), tz)
+            except (TypeError, ValueError, OverflowError, OSError):
+                raise ValueError("Pick a day and time.")
+        else:
+            start = P.parse_local(str(body.get("start") or ""), tz)
         if start.timestamp() < time.time() - 3600:
             raise ValueError("That time has already passed.")
         members = _members(user, body.get("members"))
@@ -238,6 +247,8 @@ def handle_post(h, path: str, body: dict) -> bool:
         title, rest, plan = _series_preview(cfg, members, show_id, days, start, end)
         tz, now = P.tzinfo(cfg), time.time()
         finish = plan[-1]["start"] if plan else None
+        if P.planned_count(plan) < len(rest):
+            raise ValueError(f"That would take more than {len(plan)} sessions. Pick more days or a longer time.")
         out = {"ok": True, "title": title, "episodes": len(rest), "minutes": WP.total_minutes(rest),
                "sessions": [{"when": P.when_label(int(s["start"].timestamp()), tz, now), "count": len(s["episodes"]),
                              "range": WP.range_label(s["episodes"]), "length": WP.fmt_minutes(s["minutes"])} for s in plan[:60]],
@@ -285,8 +296,10 @@ def handle_post(h, path: str, body: dict) -> bool:
 
     if path == "/api/mylist/mark":
         user = h.require_user()
+        added = []
         n = ST.mark(_members(user, body.get("members")), int(body.get("id") or 0), int(body.get("season") or 0),
-                    int(body.get("episode") or 0), watched=bool(body.get("watched", True)), through=bool(body.get("through")))
-        h.send_json({"ok": True, "changed": n})
+                    int(body.get("episode") or 0), watched=bool(body.get("watched", True)), through=bool(body.get("through")),
+                    added_for=added)
+        h.send_json({"ok": True, "changed": n, "added_for": sorted(added)})
         return True
     return False

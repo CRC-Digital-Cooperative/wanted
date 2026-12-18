@@ -81,15 +81,24 @@ def _thumb(item: dict) -> str:
     return ""
 
 
-def paginate(cfg, params: dict, delay: float = 0.05) -> list:
-    items, start = [], 0
+def paginate(cfg, params: dict, delay: float = 0.05, strict: bool = False) -> list:
+    """Every item, page by page. strict: raise JellyfinError if a page is missing, instead of
+    returning a partial list that looks complete."""
+    items, start, known_total = [], 0, 0
     while True:
         p = dict(params, StartIndex=start, Limit=PAGE)
-        data = jf_get(cfg, "/Items", p) or {}
+        data = jf_get(cfg, "/Items", p)
+        if strict and not (isinstance(data, dict) and isinstance(data.get("Items"), list)):
+            raise JellyfinError("Jellyfin didn’t return the whole list.")
+        data = data or {}
         batch = data.get("Items") or [] if isinstance(data, dict) else []
+        total = data.get("TotalRecordCount") if isinstance(data, dict) else None
+        if total is not None:
+            known_total = int(total)   # remembered, so a later page that drops it still can't end early
+        if strict and not batch and start < known_total:
+            raise JellyfinError("Jellyfin didn’t return the whole list.")
         items.extend(batch)
         start += len(batch)
-        total = data.get("TotalRecordCount") if isinstance(data, dict) else None
         if not batch or (total is not None and start >= int(total)):
             break
         time.sleep(delay)
@@ -114,8 +123,10 @@ def libraries(cfg) -> list:
     return out
 
 
-def users(cfg) -> list:
+def users(cfg, strict: bool = False) -> list:
     data = jf_get(cfg, "/Users", timeout=20)
+    if strict and not isinstance(data, list):
+        raise JellyfinError("Couldn’t read Jellyfin’s user list.")
     return [u for u in (data or []) if isinstance(u, dict) and u.get("Id")] if isinstance(data, list) else []
 
 

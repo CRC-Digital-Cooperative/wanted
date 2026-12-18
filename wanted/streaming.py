@@ -9,6 +9,7 @@ Show ids for My shows are negative (-my_titles.id) wherever they meet library sh
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -151,7 +152,10 @@ def remember(conn, kind: str, it: dict) -> None:
 # ---------------------------------------------------------------------------
 def _tmdb_hits(api, q: str) -> list:
     from . import tmdb as T
-    key = "search-" + re.sub(r"[^a-z0-9]+", "-", q.lower())[:60]
+    # The cache key carries a digest of the whole query, so different titles (e.g. in
+    # Japanese, which the readable part drops) never share an answer.
+    key = ("search-" + re.sub(r"[^a-z0-9]+", "-", q.lower())[:40] + "-"
+           + hashlib.sha256(q.encode("utf-8")).hexdigest()[:16])
     try:
         data = api.get("/search/multi", {"query": q, "include_adult": "false"}, key, 24) or {}
     except T.TMDBAuthError:
@@ -307,7 +311,26 @@ def add_title(cfg, tv, api, kind: str, user_id: int, tmdb_id=None, tvmaze_id=Non
         if not row and tvmaze_id:
             row = conn.execute("SELECT id FROM my_titles WHERE kind = ? AND tvmaze_id = ?", (kind, tvmaze_id)).fetchone()
         if row:
+            mid = row["id"]
+            has_eps = conn.execute("SELECT 1 FROM my_episodes WHERE my_id = ? LIMIT 1", (mid,)).fetchone()
+        if row and (has_eps or kind != "show" or not tvmaze_id or tv is None):
             return row["id"]
+        if row:
+            # Added before while TVmaze was down: try loading its episodes again now, and keep the
+            # TVmaze ID found this time so later refreshes include the title.
+            other = conn.execute("SELECT id FROM my_titles WHERE kind = ? AND tvmaze_id = ? AND id != ?",
+                                 (kind, tvmaze_id, mid)).fetchone()
+            if other:
+                # The same show is already listed under its TVmaze ID (added another way): use that
+                # entry rather than giving two entries the same ID.
+                mid = other["id"]
+                if conn.execute("SELECT 1 FROM my_episodes WHERE my_id = ? LIMIT 1", (mid,)).fetchone():
+                    return mid
+            else:
+                conn.execute("UPDATE my_titles SET tvmaze_id = ? WHERE id = ? AND tvmaze_id IS NULL", (tvmaze_id, mid))
+            conn.commit()
+            store_episodes(tv, mid, tvmaze_id)
+            return mid
         mid = conn.execute(
             "INSERT INTO my_titles (kind, tmdb_id, tvmaze_id, title, year, poster_path, genres, runtime, network, added_by, added_at)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -357,25 +380,38 @@ def remove_title(mid: int) -> None:
 
 
 def mark(user_ids: list, mid: int, season: int, episode: int, watched: bool = True, through: bool = False,
-         now: Optional[float] = None) -> int:
+         now: Optional[float] = None, added_for: Optional[list] = None) -> int:
     """Mark one episode (or a movie: season 0, episode 0) watched/unwatched for these people.
-    through=True also marks every earlier aired episode ("I’m up to here")."""
+    through=True also marks every earlier aired episode ("I’m up to here").
+    added_for, when given, collects the people who didn't already have it marked, so an Undo
+    takes back only what this call added."""
     now = int(time.time() if now is None else now)
     season, episode = int(season), int(episode)
     with db() as conn:
         if not conn.execute("SELECT 1 FROM my_titles WHERE id = ?", (int(mid),)).fetchone():
             raise ValueError("That title isn’t in My shows.")
         keys = [(season, episode)]
-        if through and season > 0:
-            keys = [(r["season"], r["episode"]) for r in conn.execute(
-                "SELECT season, episode FROM my_episodes WHERE my_id = ? AND (season < ? OR (season = ? AND episode <= ?))",
-                (int(mid), season, season, episode))] or keys
+        if (season > 0 or episode > 0) and watched:
+            # Only episodes that exist and have aired (the same rule My list uses).
+            aired = {(e["season"], e["episode"]) for e in episode_map(conn, now).get(-int(mid), [])}
+            if (season, episode) not in aired:
+                raise ValueError("That episode hasn’t aired yet (or isn’t in this show).")
+            if through:
+                keys = sorted(k for k in aired if k <= (season, episode))
+        elif (season > 0 or episode > 0) and through:
+            # Unmarking always works on what's already marked, even if an airdate has since moved.
+            keys = sorted({(r["season"], r["episode"]) for r in conn.execute(
+                "SELECT season, episode FROM my_watched WHERE my_id = ?", (int(mid),))
+                if (r["season"], r["episode"]) <= (season, episode)})
         n = 0
         for u in {int(x) for x in user_ids}:
             for s, e in keys:
                 if watched:
-                    n += conn.execute("INSERT OR IGNORE INTO my_watched (user_id, my_id, season, episode, at) VALUES (?,?,?,?,?)",
-                                      (u, int(mid), s, e, now)).rowcount
+                    got = conn.execute("INSERT OR IGNORE INTO my_watched (user_id, my_id, season, episode, at) VALUES (?,?,?,?,?)",
+                                       (u, int(mid), s, e, now)).rowcount
+                    n += got
+                    if got and added_for is not None and (s, e) == (season, episode) and u not in added_for:
+                        added_for.append(u)
                 else:
                     n += conn.execute("DELETE FROM my_watched WHERE user_id = ? AND my_id = ? AND season = ? AND episode = ?",
                                       (u, int(mid), s, e)).rowcount
@@ -475,9 +511,13 @@ def my_list(cfg, members: list, now: Optional[float] = None, api=None) -> list:
             item["watched"] = all((m, t["id"]) in mv for m in members) if members else False
         else:
             lst = eps.get(sid) or []
-            positions = [max(prog[m][sid]) for m in members if prog.get(m, {}).get(sid)]
-            pos = min(positions) if positions else None
-            i = WP.next_index(lst, pos)
+            # Next = the first aired episode someone picked hasn't marked (a skipped one stays next).
+            seen = [set(prog.get(m, {}).get(sid, {})) for m in members]
+            if not members:
+                i = 0 if lst else None
+            else:
+                i = next((k for k, e in enumerate(lst)
+                          if not all((e["season"], e["episode"]) in w for w in seen)), None)
             item["aired"] = len(lst)
             item["watched_count"] = min((len(prog.get(m, {}).get(sid, {})) for m in members), default=0)
             item["next"] = None if i is None else {"season": lst[i]["season"], "episode": lst[i]["episode"],

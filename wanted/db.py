@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
+import time as _time
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,17 +29,87 @@ def db() -> sqlite3.Connection:
     return conn
 
 
+SECRET_LEN = 32
+
+
+class SecretKeyError(RuntimeError):
+    pass
+
+
+def _read_secret() -> bytes:
+    """The saved key, only if it's complete. A short or empty file is never used to sign sessions."""
+    data = SECRET_PATH.read_bytes()
+    if len(data) != SECRET_LEN:
+        raise SecretKeyError(
+            f"{SECRET_PATH} is damaged ({len(data)} bytes). Stop Wanted, delete that file and start it again "
+            "(everyone will need to sign in again).")
+    return data
+
+
+def _wait_for_secret(seconds: float = 10.0) -> bytes:
+    """Another process is creating the key: wait for the finished file."""
+    end = _time.monotonic() + seconds
+    while _time.monotonic() < end:
+        if SECRET_PATH.exists() and SECRET_PATH.stat().st_size == SECRET_LEN:
+            return _read_secret()
+        _time.sleep(0.05)
+    raise SecretKeyError(f"Timed out waiting for {SECRET_PATH.name} to be created. Start Wanted again.")
+
+
 def load_secret() -> bytes:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if SECRET_PATH.exists():
-        return SECRET_PATH.read_bytes()
-    val = secrets.token_bytes(32)
-    SECRET_PATH.write_bytes(val)
+        try:
+            if os.name != "nt" and SECRET_PATH.stat().st_mode & 0o077:
+                os.chmod(SECRET_PATH, 0o600)
+        except OSError as e:
+            print(f"Warning: couldn’t make {SECRET_PATH.name} private ({type(e).__name__}).")
+        return _read_secret()
+    val = secrets.token_bytes(SECRET_LEN)
+    # Write the whole key to a private temp file first, so no one ever sees a half-written key.
+    # Every copy that creates a key does it while holding one lock file, so two copies can't
+    # publish different keys; the others wait for the finished key.
+    fd, tmp = tempfile.mkstemp(prefix=".secret-", dir=str(DATA_DIR))
+    lock = SECRET_PATH.with_name(SECRET_PATH.name + ".lock")
     try:
-        os.chmod(SECRET_PATH, 0o600)
-    except OSError:
-        pass
-    return val
+        with os.fdopen(fd, "wb") as f:
+            f.write(val)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            try:
+                return _wait_for_secret()
+            except SecretKeyError:
+                if SECRET_PATH.exists():
+                    raise
+                # Never take over someone else's lock (two copies doing that at once could each
+                # publish a different key). Ask for the leftover lock to be removed instead.
+                raise SecretKeyError(
+                    f"{lock} was left behind by a copy of Wanted that stopped while creating its key. "
+                    "Make sure Wanted isn't running, delete that file, and start Wanted again.") from None
+        try:
+            if SECRET_PATH.exists():                 # another copy finished just before we got the lock
+                return _read_secret()
+            try:
+                os.link(tmp, str(SECRET_PATH))      # never overwrites
+            except FileExistsError:
+                return _read_secret()
+            except OSError:
+                os.replace(tmp, str(SECRET_PATH))    # no hard links here; safe, since we hold the lock
+            return val
+        finally:
+            os.close(lfd)
+            try:
+                os.unlink(str(lock))
+            except OSError:
+                pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def init_db(cfg) -> None:
@@ -551,10 +623,13 @@ def _ensure_columns(conn) -> None:
         );
         """
     )
-    if not have_first:
+    # The table is created by executescript (which commits on its own), so the backfill is
+    # tracked by a flag that commits together with it: a stop in between just reruns it.
+    if not have_first or not meta_get(conn, "wanted_first_backfilled"):
         # Upgrading: everything already on the list counts as seen.
         conn.execute(
             "INSERT OR IGNORE INTO wanted_first (show_id, season, episode, first_seen) "
             "SELECT show_id, season, episode, 0 FROM wanted"
         )
+        meta_set(conn, "wanted_first_backfilled", "1")
     _ensure_1203(conn)

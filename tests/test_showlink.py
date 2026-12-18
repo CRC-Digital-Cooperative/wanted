@@ -35,6 +35,15 @@ class ShowLinkTest(unittest.TestCase):
         D.DB_PATH = D.DATA_DIR / "wanted.db"
         D.init_db(SimpleNamespace(family_mode=False, seed_ignores=[]))
         self.cfg = SimpleNamespace(years=2)
+        # Freeze "today" shortly after the fixture episodes aired, so they stay inside the window in later years.
+        real_date = R.date
+
+        class FixedDate(real_date):
+            @classmethod
+            def today(cls):
+                return real_date(2026, 12, 1)
+        R.date = FixedDate
+        self.addCleanup(setattr, R, "date", real_date)
 
     def tearDown(self):
         D.DATA_DIR, D.DB_PATH = self._old

@@ -42,7 +42,13 @@ class PathsTest(unittest.TestCase):
             self.assertIn("docker restart", r["how"])
 
     def test_systemd_hint(self):
-        r = probe(INVOCATION_ID="x")
+        # Pretend we're not in a container, so the test also passes when the suite itself runs in Docker.
+        code = ("import json; from wanted import paths; paths.in_docker = lambda: False; "
+                "print(json.dumps({'runtime': paths.runtime(), 'how': paths.restart_how()}))")
+        e = {k: v for k, v in os.environ.items() if k not in ("WANTED_HOME", "WANTED_DATA_DIR", "WANTED_DOCKER")}
+        e["INVOCATION_ID"] = "x"
+        out = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), env=e, capture_output=True, text=True, check=True)
+        r = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertEqual(r["runtime"], "systemd")
         self.assertIn("systemctl --user restart plex-wanted", r["how"])
 

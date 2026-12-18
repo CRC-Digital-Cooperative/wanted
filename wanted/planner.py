@@ -70,23 +70,33 @@ def schedule_series(episodes: list, days: list, start_hm: str, end_hm: str, from
     tz = from_dt.tzinfo
     d = from_dt.date()
     out, i, guard = [], 0, 0
+    cap = min(window, MAX_SESSION_MIN)   # a saved session can't be longer than this
     while i < len(episodes) and len(out) < max_sessions and guard < 3700:
         guard += 1
         start = datetime(d.year, d.month, d.day, sh, sm, tzinfo=tz)
         st_ts = start.timestamp()
-        clash = any(b0 < st_ts + window * 60 and b1 > st_ts for b0, b1 in (busy or []))
-        if d.weekday() in days and start > from_dt and not clash:
-            used, chunk = 0, []
-            while i < len(episodes):
-                m = int(episodes[i].get("minutes") or 0) or 30
-                if chunk and used + m > window:
+        if d.weekday() in days and start > from_dt:
+            used, chunk, j = 0, [], i
+            while j < len(episodes):
+                m = int(episodes[j].get("minutes") or 0) or 30
+                if chunk and used + m > cap:
                     break
-                chunk.append(episodes[i])
+                chunk.append(episodes[j])
                 used += m
-                i += 1
-            out.append({"start": start, "minutes": used, "episodes": chunk})
+                j += 1
+            # Check the session's real length (a long episode can run past the window).
+            saved = max(5, min(MAX_SESSION_MIN, used))   # the length that gets saved (and previewed)
+            end_ts = st_ts + saved * 60
+            if not any(b0 < end_ts and b1 > st_ts for b0, b1 in (busy or [])):
+                out.append({"start": start, "minutes": saved, "episodes": chunk})
+                i = j
         d += timedelta(days=1)
     return out
+
+
+def planned_count(plan: list) -> int:
+    """How many episodes a schedule_series() result covers (less than asked when it hit a limit)."""
+    return sum(len(s["episodes"]) for s in plan)
 
 
 def describe_rule(days: list, start_hm: str, end_hm: str) -> str:
@@ -161,15 +171,17 @@ def _row(r) -> dict:
             "start_ts": r["start_ts"], "minutes": r["minutes"], "done": bool(r["done"])}
 
 
-def sessions_for(user_ids: list, since: Optional[float] = None, limit: int = 300) -> list:
-    """Sessions that include any of these people, from `since` (default: 3 hours ago)."""
+def sessions_for(user_ids: list, since: Optional[float] = None, limit: Optional[int] = 300) -> list:
+    """Sessions that include any of these people, from `since` (default: 3 hours ago).
+    limit=None returns all of them (for clash checks)."""
     since = (time.time() - 3 * 3600) if since is None else since
     if not user_ids:
         return []
     cond = " OR ".join("user_ids LIKE ?" for _ in user_ids)
     with db() as conn:
         rows = conn.execute(f"SELECT * FROM plan_sessions WHERE start_ts + minutes * 60 >= ? AND ({cond}) "
-                            "ORDER BY start_ts LIMIT ?", [int(since)] + [f"%,{int(u)},%" for u in user_ids] + [limit]).fetchall()
+                            "ORDER BY start_ts LIMIT ?", [int(since)] + [f"%,{int(u)},%" for u in user_ids]
+                            + [-1 if limit is None else int(limit)]).fetchall()
     return [_row(r) for r in rows]
 
 
@@ -248,8 +260,15 @@ def ics(sessions: list, names: dict, cal_name: str = "Wanted watch plan", now: O
 def cal_token(user_id: int, reset: bool = False) -> str:
     key = f"cal_token:{int(user_id)}"
     with db() as conn:
-        tok = meta_get(conn, key, "")
-        if reset or not tok:
+        if reset:
+            tok = secrets.token_urlsafe(24)
+            meta_set(conn, key, tok)
+            return tok
+        # Insert only if absent, then read back: two first requests at once get the same link.
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (key, secrets.token_urlsafe(24)))
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        tok = row["value"] if row else ""
+        if not tok:   # an old empty value
             tok = secrets.token_urlsafe(24)
             meta_set(conn, key, tok)
     return tok

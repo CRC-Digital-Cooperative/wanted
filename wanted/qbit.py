@@ -9,11 +9,13 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .httputil import build_opener
+from .httputil import BlockedHost, build_opener
+from .logutil import log_warning
 from .util import UA
 
 
@@ -92,9 +94,26 @@ def list_completed(cfg) -> list:
     return list_torrents(cfg)
 
 
+def login_ok(status: int, text: str) -> bool:
+    """qBittorrent 5.x answers a good login with 204 and no body; older versions answer
+    200 with "Ok." (and 200 with "Fails." for a wrong password)."""
+    body = (text or "").strip().lower()
+    if body in ("ok.", "ok"):
+        return True
+    if body.startswith("fails"):
+        return False
+    return status == 204
+
+
 def list_torrents(cfg) -> list:
+    return list_torrents_checked(cfg)[0]
+
+
+def list_torrents_checked(cfg):
+    """(items, ok). ok False means qBittorrent couldn't be read, which is not the same as "no torrents":
+    the refresh then keeps each episode's last known download status."""
     if getattr(cfg, "no_qbit", False) or not getattr(cfg, "qbit_enabled", True):
-        return []
+        return [], True
     jar = http.cookiejar.CookieJar()
     opener = build_opener(cfg, cookie_jar=jar)
     login_url = cfg.qbit_url + "/api/v2/auth/login"
@@ -105,19 +124,24 @@ def list_torrents(cfg) -> list:
     req = urllib.request.Request(login_url, data=body, method="POST", headers={"User-Agent": UA})
     try:
         with opener.open(req, timeout=20) as resp:
-            text = resp.read().decode(errors="replace")
-            if text.strip().lower() not in ("ok.", "ok") and resp.status not in (200, 201):
-                return []
+            if not login_ok(resp.status, resp.read().decode(errors="replace")):
+                return [], False
+    except BlockedHost as e:
+        log_warning(f"qBittorrent: {e}")
+        return [], False
     except (urllib.error.URLError, OSError, ValueError):
-        return []
+        return [], False
     info_url = cfg.qbit_url + "/api/v2/torrents/info"     # read-only GET; no filter so stalled ones are seen
     req = urllib.request.Request(info_url, headers={"User-Agent": UA})
     try:
         with opener.open(req, timeout=30) as resp:
             data = json.loads(resp.read().decode())
             items = data if isinstance(data, list) else []
+    except BlockedHost as e:
+        log_warning(f"qBittorrent: {e}")
+        return [], False
     except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
-        return []
+        return [], False
     try:
         files = fetch_file_lists(cfg, items, opener)
         for it in items:
@@ -126,7 +150,7 @@ def list_torrents(cfg) -> list:
                 it["_files"] = files[h]
     except Exception:
         pass
-    return items
+    return items, True
 
 
 def check_app(cfg, timeout: int = 8):
@@ -140,9 +164,10 @@ def check_app(cfg, timeout: int = 8):
     req = urllib.request.Request(login_url, data=body, method="POST", headers={"User-Agent": UA})
     try:
         with opener.open(req, timeout=timeout) as resp:
-            text = resp.read().decode(errors="replace")
-            if text.strip().lower() not in ("ok.", "ok") and resp.status not in (200, 201):
+            if not login_ok(resp.status, resp.read().decode(errors="replace")):
                 return False, "", "Login was not accepted."
+    except BlockedHost:
+        return False, "", "Blocked host"
     except (urllib.error.URLError, OSError, ValueError) as e:
         return False, "", type(e).__name__
     req = urllib.request.Request(cfg.qbit_url + "/api/v2/app/version", headers={"User-Agent": UA})
@@ -152,6 +177,8 @@ def check_app(cfg, timeout: int = 8):
             if resp.status != 200:
                 return False, "", f"Unexpected response ({resp.status})."
             return True, (f"v{ver.lstrip('v')}" if ver else "Connected"), None
+    except BlockedHost:
+        return False, "", "Blocked host"
     except (urllib.error.URLError, OSError, ValueError) as e:
         return False, "", type(e).__name__
 
@@ -159,7 +186,8 @@ def check_app(cfg, timeout: int = 8):
 VIDEO_EXT = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm")
 _SEP = r"[.\s_\-\[\]()]"
 # S01E01, S01E01E02, S01E01-E03, S01E01-03
-EP_MULTI_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[.\s_\-]?e(\d{1,3})((?:[.\s_\-]?(?:e|-e?)\d{1,3})*)(?![0-9])", re.I)
+# A range end can't be a resolution: "S01E01-720p" is episode 1, not 1 to 720.
+EP_MULTI_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[.\s_\-]?e(\d{1,3})((?:[.\s_\-]?(?:e|-e?)\d{1,3}(?![0-9]|[pi](?![a-z])))*)(?![0-9])", re.I)
 EP_X_RE = re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9])", re.I)
 # S01, S01-S03, S01-03 (no episode after)
 SEASON_RE = re.compile(r"(?<![a-z0-9])s(\d{1,2})(?:[.\s_\-]*(?:-|to)[.\s_\-]*s?(\d{1,2}))?(?![0-9]|[.\s_\-]?e\d)", re.I)
@@ -278,6 +306,12 @@ def match_show(parsed: dict, shows: list):
             keys = s["_keys"] = _show_keys(s["title"])
         if any(c in keys for c in cands):
             hits.append(s)
+    if parsed["year"]:
+        # A show whose known year differs is a different show ("Dig.2015" isn't "Dig (2026)"),
+        # unless the year is part of its actual name ("Doctor Who 2005").
+        named = toks + (str(parsed["year"]),)
+        hits = [s for s in hits if named in s["_keys"]
+                or _show_year(s["title"], s.get("year")) in (None, parsed["year"])]
     if len(hits) > 1 and parsed["year"]:
         same = [s for s in hits if _show_year(s["title"], s.get("year")) == parsed["year"]]
         hits = same or hits
@@ -288,7 +322,7 @@ def match_show(parsed: dict, shows: list):
     return hits[0]["id"] if len(hits) == 1 else None
 
 
-def match_to_shows(items: list, shows: list, files: dict | None = None) -> dict:
+def match_to_shows(items: list, shows: list, files: dict | None = None, copy: bool = True) -> dict:
     """Map completed torrents onto (show_id, season, episode).
 
     A season pack is (show_id, season, 0); a 'Complete' pack with no season is
@@ -296,7 +330,8 @@ def match_to_shows(items: list, shows: list, files: dict | None = None) -> dict:
     known, SxxEyy found in the file names is used instead of the pack guess.
     """
     files = files or {}
-    shows = [dict(s) for s in shows]
+    if copy:
+        shows = [dict(s) for s in shows]
     hits = {}
     for item in items:
         name = item.get("name") or ""
@@ -336,6 +371,9 @@ def needs_file_list(item: dict) -> bool:
     return bool(p["title"]) and (not p["episodes"] or len(p["episodes"]) > 1)
 
 
+FILE_CACHE_DAYS = 7
+
+
 def fetch_file_lists(cfg, items: list, opener=None, cache_path=None) -> dict:
     """GET /api/v2/torrents/files?hash=… (read-only), cached per hash on disk.
 
@@ -351,24 +389,36 @@ def fetch_file_lists(cfg, items: list, opener=None, cache_path=None) -> dict:
     except (OSError, ValueError):
         cache = {}
     out, changed = {}, False
+    src = (getattr(cfg, "qbit_url", "") or "").rstrip("/")
+    now = time.time()
     for item in items:
         h = (item.get("hash") or "").lower()
         if not re.fullmatch(r"[0-9a-f]{32,64}", h) or not needs_file_list(item):
             continue
-        if h in cache:
-            out[h] = cache[h]
+        ent = cache.get(h)
+        # Entries are tied to this qBittorrent and re-checked weekly (files can be renamed).
+        same_src = isinstance(ent, dict) and ent.get("src") == src and isinstance(ent.get("names"), list)
+        if same_src and now - float(ent.get("t") or 0) < FILE_CACHE_DAYS * 86400:
+            out[h] = ent["names"]
             continue
+        # An expired entry from this same qBittorrent is still better than guessing from the pack name.
+        stale = ent["names"] if same_src else None
         if opener is None:
+            if stale is not None:
+                out[h] = stale
             continue
         req = urllib.request.Request(cfg.qbit_url + "/api/v2/torrents/files?hash=" + urllib.parse.quote(h),
                                      headers={"User-Agent": UA})
         try:
             with opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode())
-        except (urllib.error.URLError, OSError, ValueError):
+        except (BlockedHost, urllib.error.URLError, OSError, ValueError):
+            if stale is not None:
+                out[h] = stale   # keep the last known file list rather than treating the pack as complete
             continue
         names = [d.get("name") for d in data if isinstance(d, dict) and d.get("name")] if isinstance(data, list) else []
-        out[h] = cache[h] = names
+        out[h] = names
+        cache[h] = {"names": names, "t": now, "src": src}
         changed = True
     if changed:
         try:
