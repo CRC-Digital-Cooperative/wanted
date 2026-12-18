@@ -120,6 +120,34 @@ class AllowlistHandler(urllib.request.BaseHandler):
         raise BlockedHost("Only http and https requests are allowed.")
 
 
+_CRED_HEADERS = {"x-plex-token", "x-emby-token", "authorization", "cookie", "x-api-key"}
+
+
+class AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Checks every redirect target against the allowlist (so ftp:// or an unlisted host is
+    refused before any connection), and drops credentials when a redirect leaves the
+    original host or goes from https to http."""
+
+    def __init__(self, cfg=None):
+        self.cfg = cfg
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url(newurl, self.cfg)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old, dst = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
+            downgrade = old.scheme == "https" and dst.scheme != "https"
+            moved = (old.hostname or "").lower() != (dst.hostname or "").lower()
+            if downgrade or moved:
+                for k in list(new.headers):
+                    if k.lower() in _CRED_HEADERS:
+                        del new.headers[k]
+                for k in list(new.unredirected_hdrs):
+                    if k.lower() in _CRED_HEADERS:
+                        del new.unredirected_hdrs[k]
+        return new
+
+
 class IPHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, dest_ip, dest_port, **kwargs):
         self._dest_ip = dest_ip
@@ -150,7 +178,7 @@ class IPHandler(urllib.request.HTTPSHandler):
 
 def build_opener(cfg=None, *handlers, cookie_jar=None):
     """The only way to get an opener. Adds the allowlist and a normal TLS context."""
-    hs = [AllowlistHandler(cfg)]
+    hs = [AllowlistHandler(cfg), AllowlistRedirectHandler(cfg)]
     if cookie_jar is not None:
         hs.append(urllib.request.HTTPCookieProcessor(cookie_jar))
     hs.extend(handlers)

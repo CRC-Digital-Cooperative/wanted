@@ -44,10 +44,15 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Every later job builds this exact commit, even if the branch moves on while the release runs.
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SRC }}
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -60,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SRC }}
+          ref: ${{ needs.test.outputs.sha }}
       - name: Create the release if it was only tagged
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,12 +81,12 @@ jobs:
           fi
 
   source-zip:
-    needs: prepare
+    needs: [test, prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SRC }}
+          ref: ${{ needs.test.outputs.sha }}
       - name: Show the release's version in the app
         run: |
           python3 packaging/stamp_version.py "$TAG"
@@ -97,12 +102,12 @@ jobs:
         run: gh release upload "$TAG" "wanted-${TAG}.zip" Wanted-Linux.zip --clobber
 
   windows:
-    needs: prepare
+    needs: [test, prepare]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SRC }}
+          ref: ${{ needs.test.outputs.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -119,12 +124,12 @@ jobs:
         run: gh release upload "$env:TAG" "dist/Wanted-Windows.zip" --clobber
 
   docker:
-    needs: prepare
+    needs: [test, prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SRC }}
+          ref: ${{ needs.test.outputs.sha }}
       - name: Show the release's version in the app
         run: python3 packaging/stamp_version.py "$TAG"
       - uses: docker/setup-qemu-action@v3

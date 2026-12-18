@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 import urllib.parse
 from http.server import ThreadingHTTPServer
 from typing import Optional
@@ -27,7 +28,7 @@ from . import health
 from . import refresh as R
 from . import whatson, whatsnew
 from .paths import RESTART_HOW, runtime
-from .db import DATA_DIR, TEMPLATE, db, household_uid, load_secret, meta_get
+from .db import DATA_DIR, TEMPLATE, db, SecretKeyError, household_uid, load_secret, meta_get
 from .util import APP_VERSION, ISSUES_LABEL, ISSUES_URL, SUPPORT_LABEL, SUPPORT_URL
 from . import autosched
 from . import movies as M
@@ -69,6 +70,17 @@ class ApiError(Exception):
         self.code = code
         self.status = status
         self.message = message or FRIENDLY.get(code) or "Something went wrong."
+
+
+def _created_after(created_at, issued_ts) -> bool:
+    """True when a person row was made after a session was issued (allowing a little clock slack)."""
+    try:
+        made = datetime.fromisoformat(str(created_at or "").replace("Z", "+00:00"))
+        if made.tzinfo is None:
+            made = made.replace(tzinfo=timezone.utc)
+        return made.timestamp() > float(issued_ts) + 5
+    except (ValueError, TypeError):
+        return False
 
 
 def _int(v, field="id") -> int:
@@ -250,13 +262,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.cfg.family_mode:
             return {"id": household_uid(), "name": "Me", "role": "admin", "single": True}
         token = auth.parse_session_cookie(self.headers.get("Cookie") or "")
-        uid = auth.read_session(token, self.server.secret)  # type: ignore
-        if not uid:
+        got = auth.read_session_full(token, self.server.secret)  # type: ignore
+        if not got:
             return None
+        uid, issued = got
         with db() as conn:
             row = F.user_row(conn, uid)
         if not row or row["role"] not in F.VISIBLE_ROLES:
             return None
+        if _created_after(row["created_at"], issued):
+            return None  # signed in before this person existed: it was someone else's session
         return {"id": row["id"], "name": row["name"], "role": row["role"], "single": False}
 
     def require_user(self) -> dict:
@@ -626,15 +641,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "SELECT * FROM users WHERE name = ? COLLATE NOCASE", ((body.get("name") or "").strip(),)
                     ).fetchone()
             name_key = str(row["id"]) if row else str(body.get("name") or uid or "")
-            if auth.pin_is_limited(ip, name_key):
+            ticket = auth.begin_pin_attempt(ip, name_key)
+            if ticket is None:
                 raise ApiError("rate_limited", 429)
             if not row or row["role"] not in F.VISIBLE_ROLES:
-                auth.record_pin_failure(ip, name_key)
                 raise ApiError("bad_login", 401, "Pick your name from the list.")
             if not auth.verify_pin(str(body.get("pin") or ""), row["pin_hash"]):
-                auth.record_pin_failure(ip, name_key)
                 raise ApiError("bad_login", 401)
-            auth.clear_pin_failures(ip, name_key)
+            auth.finish_pin_attempt(ip, name_key, ticket, ok=True)
             token = auth.sign_session(row["id"], self.server.secret)  # type: ignore
             self.send_json({"ok": True, "user": F.public_user(row)}, set_cookie=auth.session_cookie(token))
             return
@@ -775,7 +789,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(parts) != 6:
                 raise ApiError("not_found", 404)
             req = M.decide(_int(parts[4]), parts[5], user)
-            self.send_json({"ok": True, "request": req, "pending": F.badge_count(cfg.auto_track_requests)})
+            out = {"ok": True, "request": req, "pending": F.badge_count(cfg.auto_track_requests)}
+            try:
+                with db() as conn:   # a decision can track or untrack the movie: keep wanted.txt in step
+                    R.write_exports(conn, cfg)
+            except Exception as e:
+                # The decision is saved either way; only the export files are behind.
+                from .logutil import log_warning
+                log_warning(f"Couldn't update the export files after a movie request decision ({type(e).__name__}).")
+                out["warning"] = "Saved, but the wanted.txt export couldn’t be updated. It catches up on the next refresh."
+            self.send_json(out)
             return
 
         if path.startswith("/api/movies/") and path.endswith("/pick"):
@@ -787,13 +810,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/refresh":
-            if R.STATE.running:
+            # Claim the lock here, so "started" is only said when this request really starts one.
+            if R.STATE.running or not R.REFRESH_LOCK.acquire(blocking=False):
                 self.send_json({"ok": True, "already": True, **R.STATE.snapshot()})
                 return
 
             def job():
-                if not R.REFRESH_LOCK.acquire(blocking=False):
-                    return
                 try:
                     R.run_refresh(cfg, tv, full_status=bool(body.get("full")))
                 except Exception:
@@ -801,7 +823,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 finally:
                     R.REFRESH_LOCK.release()
 
-            threading.Thread(target=job, daemon=True).start()
+            try:
+                threading.Thread(target=job, daemon=True).start()
+            except BaseException:
+                R.REFRESH_LOCK.release()
+                raise
             self.send_json({"ok": True, "started": True})
             return
 
@@ -945,7 +971,10 @@ def _attach_for(main):
 
 
 def serve(cfg, tv):
-    secret = load_secret()
+    try:
+        secret = load_secret()
+    except SecretKeyError as e:
+        raise SystemExit(str(e)) from None
     # After "Restart app now" on Windows the old copy may still hold the port
     # for a moment, so the new copy keeps trying for a few seconds.
     tries = 40 if os.environ.pop("WANTED_RESTARTED", "") == "1" else 1

@@ -36,21 +36,14 @@ _STARTED = False
 
 
 def ensure_tables(conn) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS rss_seen (
-            title TEXT PRIMARY KEY,
-            first_seen REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS rss_hits (
-            show_id INTEGER NOT NULL,
-            season INTEGER NOT NULL,
-            episode INTEGER NOT NULL,
-            title TEXT,
-            first_seen REAL,
-            PRIMARY KEY (show_id, season, episode)
-        );
-        """
+    # Plain execute() (not executescript, which commits first): this runs in the
+    # middle of a refresh and must not commit that refresh's half-done work.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rss_seen (title TEXT PRIMARY KEY, first_seen REAL NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rss_hits (show_id INTEGER NOT NULL, season INTEGER NOT NULL, "
+        "episode INTEGER NOT NULL, title TEXT, first_seen REAL, PRIMARY KEY (show_id, season, episode))"
     )
 
 
@@ -75,6 +68,8 @@ def parse_feed(raw: bytes) -> list:
     if b"<!doctype" in head or b"<!entity" in raw.lower():
         raise ValueError("The feed has a DOCTYPE or entity in it, which Wanted doesn’t read.")
     root = ET.fromstring(raw)
+    if root.tag.rsplit("}", 1)[-1].lower() not in ("rss", "feed", "rdf"):
+        raise ValueError("That address didn’t return an RSS feed.")
     out = []
     for el in root.iter():
         tag = el.tag.rsplit("}", 1)[-1].lower()
@@ -155,8 +150,8 @@ def rebuild_hits(conn) -> int:
     shows = [dict(r) for r in conn.execute("SELECT id, title, year, in_plex FROM shows")]
     seen = list(conn.execute("SELECT title, first_seen FROM rss_seen ORDER BY first_seen"))
     hits = {}
-    for r in seen:
-        for key, name in qbit.match_to_shows([{"name": r["title"]}], shows).items():
+    for r in seen:  # shows are matched in place (title keys are built once, not per name)
+        for key, name in qbit.match_to_shows([{"name": r["title"]}], shows, copy=False).items():
             if key not in hits:
                 hits[key] = (name, r["first_seen"])
     conn.execute("DELETE FROM rss_hits")
@@ -192,6 +187,8 @@ def poll(cfg) -> dict:
         return status(cfg)
     with _LOCK:
         now = time.time()
+        if not enabled(cfg):
+            return status(cfg)
         try:
             items = fetch(cfg)
             err = ""
@@ -202,6 +199,14 @@ def poll(cfg) -> dict:
             if err:
                 meta_set(conn, "rss_last_error", err)
             else:
+                # The remembered names belong to one feed address. If they're from another one (a switch
+                # whose cleanup didn't finish), start fresh before adding this feed's names.
+                fid = _feed_id(cfg)
+                owner = meta_get(conn, "rss_history_for", "") or ""
+                if owner and owner != fid:
+                    conn.execute("DELETE FROM rss_seen")
+                    conn.execute("DELETE FROM rss_hits")
+                meta_set(conn, "rss_history_for", fid)
                 new = store(conn, items, now)
                 rebuild_hits(conn)
                 meta_set(conn, "rss_last_error", "")
@@ -230,12 +235,41 @@ def status(cfg) -> dict:
     return out
 
 
+def _url_id(url: str) -> str:
+    """A short fingerprint of a feed address (the address itself holds a private key)."""
+    import hashlib
+    return hashlib.sha256((url or "").encode()).hexdigest()[:16]
+
+
+def _feed_id(cfg) -> str:
+    return _url_id(getattr(cfg, "rss_feed_url", "") or "")
+
+
+def replace_feed(save, old_url: str = "") -> None:
+    """Switch to a different feed: save() writes the new address; only if that works is the
+    old feed's history cleared. Both happen under the poll lock, so a poll of the old
+    address can't land in between. The history is first labelled as the old feed's, so if
+    the cleanup fails, the next poll of the new feed still knows to start fresh."""
+    with _LOCK:
+        with db() as conn:
+            ensure_tables(conn)
+            if not (meta_get(conn, "rss_history_for", "") or ""):
+                meta_set(conn, "rss_history_for", _url_id(old_url) if old_url else "unknown")
+        save()
+        _forget()
+
+
 def forget(cfg) -> None:
-    with _LOCK, db() as conn:
+    with _LOCK:
+        _forget()
+
+
+def _forget() -> None:
+    with db() as conn:
         ensure_tables(conn)
         conn.execute("DELETE FROM rss_seen")
         conn.execute("DELETE FROM rss_hits")
-        for k in ("rss_last_ok", "rss_last_try", "rss_last_error", "rss_last_items", "rss_last_new"):
+        for k in ("rss_last_ok", "rss_last_try", "rss_last_error", "rss_last_items", "rss_last_new", "rss_history_for"):
             meta_set(conn, k, "")
 
 

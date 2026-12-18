@@ -15,6 +15,7 @@ made in Wanted always wins over the imported one for that person.
 """
 from __future__ import annotations
 
+import threading
 import time
 from typing import Iterable, Optional
 
@@ -109,10 +110,21 @@ def movie_rows(owned: list, key: str = "user_rating") -> list:
     return out
 
 
+# Held while imported ratings are written, and while Settings turns import off and clears
+# them, so an import already under way can't put them back after the opt-out.
+IMPORT_LOCK = threading.RLock()
+
+
+def _on(cfg) -> bool:
+    return bool(getattr(cfg, "import_ratings", True))
+
+
 def import_plex_shows(cfg, plex_shows: list) -> int:
-    if not getattr(cfg, "import_ratings", True) or (getattr(cfg, "media_backend", "plex") or "plex") != "plex":
+    if not _on(cfg) or (getattr(cfg, "media_backend", "plex") or "plex") != "plex":
         return 0
-    with db() as conn:
+    with IMPORT_LOCK, db() as conn:
+        if not _on(cfg):
+            return 0
         people = owner_people(conn)
         drop_others(conn, people, "show", "plex")
         conn.execute("DELETE FROM imported_ratings WHERE source='jellyfin'")
@@ -120,9 +132,11 @@ def import_plex_shows(cfg, plex_shows: list) -> int:
 
 
 def import_plex_movies(cfg, owned: list) -> int:
-    if not getattr(cfg, "import_ratings", True) or (getattr(cfg, "media_backend", "plex") or "plex") != "plex":
+    if not _on(cfg) or (getattr(cfg, "media_backend", "plex") or "plex") != "plex":
         return 0
-    with db() as conn:
+    with IMPORT_LOCK, db() as conn:
+        if not _on(cfg):
+            return 0
         people = owner_people(conn)
         drop_others(conn, people, "movie", "plex")
         return replace_rows(conn, people, "movie", "plex", movie_rows(owned))
@@ -166,7 +180,7 @@ def import_jellyfin(cfg) -> int:
     if not getattr(cfg, "import_ratings", True) or getattr(cfg, "media_backend", "plex") != "jellyfin":
         return 0
     from . import jellyfin as J
-    us = J.users(cfg)
+    us = J.users(cfg, strict=True)   # a failed read raises: never treat it as "nobody is linked"
     by_num = {J.account_num(u["Id"]): u["Id"] for u in us}
     with db() as conn:
         links = {}
@@ -178,14 +192,22 @@ def import_jellyfin(cfg) -> int:
             house = J.household_user(cfg, us)
             if house:
                 links.setdefault(house, []).append(hid)
-    with db() as conn:
+    with IMPORT_LOCK, db() as conn:
+        if not _on(cfg):
+            return 0
         drop_others(conn, [p for ps in links.values() for p in ps], None, "jellyfin")
         conn.execute("DELETE FROM imported_ratings WHERE source='plex'")
     n = 0
     for jf_uid, people in links.items():
-        items = J.paginate(cfg, {"UserId": jf_uid, "Recursive": "true", "IncludeItemTypes": "Movie,Series",
-                                 "Fields": "ProviderIds", "EnableUserData": "true", "EnableImageTypes": ""})
-        with db() as conn:
+        try:
+            items = J.paginate(cfg, {"UserId": jf_uid, "Recursive": "true", "IncludeItemTypes": "Movie,Series",
+                                     "Fields": "ProviderIds", "EnableUserData": "true", "EnableImageTypes": ""},
+                               strict=True)
+        except J.JellyfinError:
+            continue   # an incomplete list: keep this person's ratings as they were
+        with IMPORT_LOCK, db() as conn:
+            if not _on(cfg):
+                return n
             n += replace_rows(conn, people, None, "jellyfin", jellyfin_rows(conn, items))
     return n
 
@@ -208,6 +230,8 @@ def effective(conn, user_ids: list) -> list:
         out.append({"user_id": r["user_id"], "kind": r["kind"], "ref": r["ref"], "stars": int(r["stars"]),
                     "title": r["title"], "year": r["year"], "tmdb_id": r["tmdb_id"], "rated_at": r["imported_at"],
                     "source": r["source"]})
+    # One newest-first list (the app's own rating still wins for the same title, above).
+    out.sort(key=lambda r: float(r.get("rated_at") or 0), reverse=True)
     return out
 
 

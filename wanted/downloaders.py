@@ -79,7 +79,22 @@ def _tr_rpc_url(cfg) -> str:
     return u if u.endswith("/rpc") else u + "/transmission/rpc"
 
 
-def transmission_call(cfg, method: str, arguments: dict, timeout: int = 20):
+def _timeout(cfg) -> float:
+    """Per-request timeout: 20 s normally, or the Settings test's own budget."""
+    return getattr(cfg, "_check_timeout", None) or 20
+
+
+class _Timed:
+    """The same config, but with a shorter timeout for a Settings connection test."""
+    def __init__(self, cfg, timeout):
+        self._cfg = cfg
+        self._check_timeout = timeout
+
+    def __getattr__(self, name):
+        return getattr(self._cfg, name)
+
+
+def transmission_call(cfg, method: str, arguments: dict, timeout=None):
     if method not in ("torrent-get", "session-get"):
         raise ClientError("Only read-only Transmission calls are allowed.")
     url = _tr_rpc_url(cfg)
@@ -89,7 +104,8 @@ def transmission_call(cfg, method: str, arguments: dict, timeout: int = 20):
     body = json.dumps({"method": method, "arguments": arguments}).encode()
     for _ in range(2):
         try:
-            _st, data = http_json(url, opener, headers, timeout=timeout, retries=1, data=body, method="POST", cfg=cfg)
+            _st, data = http_json(url, opener, headers, timeout=timeout or _timeout(cfg), retries=1, data=body,
+                                  method="POST", cfg=cfg)
         except urllib.error.HTTPError as e:
             if e.code == 409 and e.headers.get("X-Transmission-Session-Id"):
                 headers["X-Transmission-Session-Id"] = e.headers.get("X-Transmission-Session-Id")
@@ -161,7 +177,7 @@ class _Deluge:
         self.n += 1
         body = json.dumps({"method": method, "params": params, "id": self.n}).encode()
         _st, data = http_json(self.url, self.opener, {"Content-Type": "application/json", "User-Agent": UA},
-                              timeout=20, retries=1, data=body, method="POST", cfg=self.cfg)
+                              timeout=_timeout(self.cfg), retries=1, data=body, method="POST", cfg=self.cfg)
         if not isinstance(data, dict):
             raise ClientError("Deluge answered, but not with a normal reply.")
         if data.get("error"):
@@ -235,7 +251,7 @@ def _sab(cfg, mode: str, extra: dict = None, key: bool = True):
     url = base + "?" + urllib.parse.urlencode(q)
     _st, data = http_json(url, build_opener(cfg), dict({"Accept": "application/json", "User-Agent": UA},
                                                        **_basic(cfg.sabnzbd_username, cfg.sabnzbd_password)),
-                          timeout=20, retries=1, cfg=cfg)
+                          timeout=_timeout(cfg), retries=1, cfg=cfg)
     if isinstance(data, dict) and data.get("error"):
         raise ClientError("SABnzbd didn’t accept that API key." if "key" in str(data["error"]).lower()
                           else "SABnzbd: " + str(data["error"])[:120])
@@ -300,7 +316,7 @@ def _nzbget(cfg, method: str, params: list):
     try:
         _st, data = http_json(base, build_opener(cfg), dict({"Content-Type": "application/json", "User-Agent": UA},
                                                             **_basic(cfg.nzbget_username, cfg.nzbget_password)),
-                              timeout=20, retries=1, data=body, method="POST", cfg=cfg)
+                              timeout=_timeout(cfg), retries=1, data=body, method="POST", cfg=cfg)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise ClientError("NZBGet didn’t accept that username or password.")
@@ -364,18 +380,23 @@ _CHECK = {"transmission": transmission_check, "deluge": deluge_check, "sabnzbd":
 
 def list_items(cfg) -> list:
     """All items from the configured client in qBittorrent's shape; [] when off or unreachable."""
+    return list_items_checked(cfg)[0]
+
+
+def list_items_checked(cfg):
+    """(items, ok): ok False when the client couldn't be read (not the same as an empty list)."""
     if not cfg.downloads_active():
-        return []
+        return [], True
     client = cfg.download_client
     if client == "qbittorrent":
         from . import qbit
-        return qbit.list_torrents(cfg)
+        return qbit.list_torrents_checked(cfg)
     try:
-        return _ITEMS[client](cfg)
+        return _ITEMS[client](cfg), True
     except Exception:
         from .logutil import log_warning
         log_warning("Could not read %s status; the rest of the refresh still ran.", label(cfg))
-        return []
+        return [], False
 
 
 def check(cfg, timeout: int = 8):
@@ -386,6 +407,7 @@ def check(cfg, timeout: int = 8):
         return qbit.check_app(cfg, timeout=timeout)
     if client not in _CHECK:
         return False, "", "No download client selected."
+    cfg = _Timed(cfg, timeout)
     try:
         return True, _CHECK[client](cfg), None
     except ClientError as e:

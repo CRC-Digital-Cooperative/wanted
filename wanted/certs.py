@@ -116,18 +116,22 @@ def lookup(api, ids, country: str = "US", max_new: int = 24) -> dict:
     ids = [int(i) for i in dict.fromkeys(ids) if i]
     with db() as conn:
         have = known(conn, ids, country)
+        stale_nr = {t for t, c in known(conn, ids, country, any_age=True).items() if c == NR}
     todo = [i for i in ids if i not in have][:max(0, int(max_new))]
+    nr_hours = max(1, int(FRESH_NR // 3600))
 
     def one(tid):
+        # Rechecking an old "NR": cached answers older than the NR window don't count.
+        hours = nr_hours if tid in stale_nr else 720
         # Reuse the Movies tab's cached detail (it already has release_dates) before asking TMDB.
         try:
-            cached = api.peek(f"moviefull-{tid}", 720)
+            cached = api.peek(f"moviefull-{tid}", hours)
         except Exception:
             cached = None
         res = from_detail(cached)
         if res is None:
             try:
-                res = from_detail(api.get(f"/movie/{tid}/release_dates", None, f"reldates-{tid}", 720))
+                res = from_detail(api.get(f"/movie/{tid}/release_dates", None, f"reldates-{tid}", hours))
             except Exception:
                 return tid, None
         return tid, from_release_dates(res or [], country)
@@ -177,9 +181,17 @@ def fill(cfg, items, max_new: int = 24, api=None) -> list:
     if not movies:
         return items
     country = getattr(cfg, "tmdb_country", "US") if cfg is not None else "US"
+    ids = [int(it["tmdb_id"]) for it in movies]
     with db() as conn:
-        have = labels(conn, [it["tmdb_id"] for it in movies], country)
-    need = [int(it["tmdb_id"]) for it in movies if int(it["tmdb_id"]) not in have]
+        have = labels(conn, ids, country)          # any age: shown if a fresh lookup fails
+        current = set(known(conn, ids, country))   # fresh enough to skip asking again
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for r in conn.execute(f"SELECT tmdb_id, content_rating FROM movies_owned WHERE tmdb_id IN "
+                                  f"({','.join('?' * len(chunk))})", chunk):
+                if plex_label(r["content_rating"]):
+                    current.add(int(r["tmdb_id"]))   # Plex's own rating always wins
+    need = [i for i in dict.fromkeys(ids) if i not in current]
     if need and max_new > 0 and cfg is not None:
         try:
             from . import tmdb as T

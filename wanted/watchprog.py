@@ -131,7 +131,13 @@ def show_episodes(conn, show_ids=None) -> dict:
     for r in rows:
         lst = out.setdefault(r["show_id"], [])
         if lst and (lst[-1]["season"], lst[-1]["episode"]) == (r["season"], r["episode"]):
-            continue                                  # duplicate files of one episode
+            # Duplicate files of one episode: one entry, watched if any copy was watched.
+            e = lst[-1]
+            e["view_count"] = max(e["view_count"], int(r["view_count"] or 0))
+            e["last_viewed_at"] = max(e["last_viewed_at"], int(r["last_viewed_at"] or 0))
+            if not e["secs"] and r["duration"]:
+                e["secs"] = int(r["duration"])
+            continue
         lst.append({"season": int(r["season"]), "episode": int(r["episode"]), "title": r["title"] or "",
                     "secs": int(r["duration"]) if r["duration"] else None, "show_rt": r["runtime"],
                     "view_count": int(r["view_count"] or 0), "last_viewed_at": int(r["last_viewed_at"] or 0)})
@@ -415,12 +421,12 @@ def next_up(conn, members: list, ep_map: dict, prog: dict, budget=None, open_end
         tkey = (shows[sid]["title"] or "").strip().lower()
         if tkey in titles_seen:
             continue
-        titles_seen.add(tkey)
         eps = ep_map.get(sid) or []
         i = group_next(eps, prog, members, sid)
         fit = fit_episodes(eps, i, budget, open_ended)
         if not fit:
             continue
+        titles_seen.add(tkey)   # only once it fits, so an older copy that fits can still show
         s = shows[sid]
         out.append({"show_id": sid, "title": s["title"], "year": s["year"], "poster": s["poster"], "mine": sid < 0,
                     "network": s.get("network") or "",

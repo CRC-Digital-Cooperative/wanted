@@ -6,6 +6,7 @@ here logs values.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
@@ -279,7 +280,8 @@ def test_qbit(cfg, url=None, username=None, password=None) -> dict:
     url = (url if url is not None else cfg.qbit_url).strip().rstrip("/")
     if not _url_ok(url):
         return {"ok": False, "error": "Enter the qBittorrent Web UI address, like http://127.0.0.1:8080"}
-    probe = _Probe(cfg, qbit_url=url, qbit_user=(username if username is not None else cfg.qbit_user),
+    probe = _Probe(cfg, download_client="qbittorrent", qbit_url=url,
+                   qbit_user=(username if username is not None else cfg.qbit_user),
                    qbit_password=password or cfg.qbit_password)
     ok, detail, err = qbit.check_app(probe, timeout=8)
     if ok:
@@ -501,15 +503,19 @@ def save_section(cfg, section: str, body: dict) -> dict:
             return {"ok": False, "error": "Paste the RSS feed address first."}
         upd = {"check_minutes": str(mins)}
         msg = "RSS settings saved."
+        changed = False
         if url:
             res = test_rss(cfg, url)
             if not res["ok"]:
                 return {"ok": False, "error": res["error"]}
-            if url != getattr(cfg, "rss_feed_url", ""):
-                rssfeed.forget(cfg)          # a different feed: start fresh
+            changed = url != getattr(cfg, "rss_feed_url", "")
             upd["feed_url"] = url
             msg = res["detail"] + ". Saved."
-        _write(cfg, {"rss": upd})
+        if changed:
+            # A different feed: start fresh, but only once the new address is saved.
+            rssfeed.replace_feed(lambda: _write(cfg, {"rss": upd}), old_url=getattr(cfg, "rss_feed_url", "") or "")
+        else:
+            _write(cfg, {"rss": upd})
         threading.Thread(target=rssfeed.poll, args=(cfg,), daemon=True).start()
         return {"ok": True, "message": msg + f" Wanted checks it every {mins} minutes."}
     if section == "rss_remove":
@@ -544,13 +550,15 @@ def save_section(cfg, section: str, body: dict) -> dict:
         return {"ok": True, "message": "Saved."}
     if section == "import_ratings":
         on = _bool(body.get("import_ratings", getattr(cfg, "import_ratings", True)))
-        _write(cfg, {"foryou": {"import_ratings": "true" if on else "false"}})
         if not on:
             from .db import db as _db
             from . import ratings_import as RI
-            with _db() as conn:
-                RI.clear_all(conn)
+            with RI.IMPORT_LOCK:   # an import already under way waits, then sees "off"
+                _write(cfg, {"foryou": {"import_ratings": "false"}})
+                with _db() as conn:
+                    RI.clear_all(conn)
             return {"ok": True, "message": "Rating import is off. Imported ratings were removed; your own ratings in Wanted stay."}
+        _write(cfg, {"foryou": {"import_ratings": "true"}})
         return {"ok": True, "message": "Rating import is on. Ratings are read on the next Refresh (never written back)."}
     if section == "tmdb":
         value = configwrite.clean_value(body.get("value") or "")
@@ -596,7 +604,7 @@ def save_section(cfg, section: str, body: dict) -> dict:
             hours = float(body.get("interval_hours", cfg.interval_hours) or 0)
         except (TypeError, ValueError):
             return {"ok": False, "error": "Extra refresh hours should be a number (0 for off)."}
-        if hours < 0 or hours > 168:
+        if not math.isfinite(hours) or hours < 0 or hours > 168:
             return {"ok": False, "error": "Extra refresh hours should be between 0 and 168."}
         _write(cfg, {"refresh": {"daily_refresh": "off" if daily in ("none", "disabled") else daily,
                                  "timezone": tz, "interval_hours": f"{hours:g}"}})
@@ -696,6 +704,11 @@ def restart_soon(delay: float = 0.6) -> None:
         except Exception:
             pass
         argv = _restart_argv()
+        try:   # exec and os._exit skip atexit: withdraw the wanted.local announcements first
+            from . import localname
+            localname.stop()
+        except Exception:
+            pass
         if os.name == "nt":
             import subprocess
             env = dict(os.environ, WANTED_RESTARTED="1")

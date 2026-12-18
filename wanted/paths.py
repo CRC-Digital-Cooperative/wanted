@@ -55,16 +55,11 @@ def restart_how() -> str:
         return "restart the container (for example: docker restart wanted)"
     if rt == "windows-app":
         return "close the Wanted window and open Wanted.exe again"
-    if rt == "systemd" or (os.name == "posix" and not FROZEN and _has_user_service()):
+    if rt == "systemd":   # only when systemd started this copy (a manual copy needs Ctrl+C)
         return "run systemctl --user restart plex-wanted"
     if os.name == "nt":
         return "close the Wanted window and start it again"
     return "stop it with Ctrl+C and start it again"
-
-
-def _has_user_service() -> bool:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return (base / "systemd" / "user" / "plex-wanted.service").exists()
 
 
 RESTART_HOW = restart_how()

@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import configparser
 import os
+import math
 import re
+import sys
+import threading
 from pathlib import Path
 
 from .util import parse_ignore_line
@@ -12,6 +15,42 @@ from .util import parse_ignore_line
 DOWNLOAD_CLIENTS = ("none", "qbittorrent", "transmission", "deluge", "sabnzbd", "nzbget")
 DEFAULT_URLS = {"transmission": "http://127.0.0.1:9091", "deluge": "http://127.0.0.1:8112",
                 "sabnzbd": "http://127.0.0.1:8080", "nzbget": "http://127.0.0.1:6789"}
+
+
+# Held while a Settings save swaps in new values, so a request never pairs one
+# server's address with another server's credential.
+LIVE_LOCK = threading.Lock()
+
+
+def plex_pair(cfg) -> tuple:
+    """(url, token) for Plex, read together."""
+    with LIVE_LOCK:
+        return (getattr(cfg, "plex_url", "") or ""), (getattr(cfg, "plex_token", "") or "")
+
+
+def _warn(msg: str) -> None:
+    try:
+        print(f"Warning: {msg}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _num(g, sec, key, default, kind=float, lo=None, hi=None):
+    """Read a number from config.ini; a bad value falls back to the default with a warning
+    (naming only the section and key, never the value)."""
+    raw = g(sec, key, str(default)) or str(default)
+    try:
+        val = kind(raw)
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError
+    except (TypeError, ValueError):
+        _warn(f"[{sec}] {key} in config.ini isn’t a valid number, so the default ({default}) is used.")
+        return default
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
 
 
 def is_loopback(host: str) -> bool:
@@ -97,7 +136,8 @@ class Config:
             self.unfinished_days = 14
 
         # Privacy / sharing extras.
-        self.require_sign_in = g("server", "require_sign_in", "true").lower() in ("1", "true", "yes", "on")
+        # Only an explicit "off" value turns sign-in off; a typo keeps it on.
+        self.require_sign_in = g("server", "require_sign_in", "true").lower() not in ("0", "false", "no", "off")
         # The support link is fixed (util.SUPPORT_URL). An old [server] donate_url line is simply ignored.
 
         self.qbit_enabled = g("qbittorrent", "enabled", "true").lower() in ("1", "true", "yes", "on")
@@ -106,14 +146,14 @@ class Config:
         self.qbit_password = g("qbittorrent", "password") or os.environ.get("QBIT_PASSWORD", "")
         self.qbit_password_source = "config" if g("qbittorrent", "password") else ("env" if self.qbit_password else "")
 
-        self.years = int(g("refresh", "years", "2") or "2")
-        self.days = int(g("refresh", "days", "28") or "28")
-        self.interval_hours = float(g("refresh", "interval_hours", "0") or "0")
+        self.years = _num(g, "refresh", "years", 2, int, lo=0)
+        self.days = _num(g, "refresh", "days", 28, int, lo=0)
+        self.interval_hours = _num(g, "refresh", "interval_hours", 0.0, float, lo=0.0, hi=168.0)
         # Daily auto-refresh. "02:00", or blank/off to disable. DST-aware via timezone.
         self.daily_refresh = g("refresh", "daily_refresh", "02:00")
         self.timezone = g("refresh", "timezone", "America/Chicago") or "America/Chicago"
-        self.tvmaze_ttl_hours = float(g("refresh", "tvmaze_ttl_hours", "24") or "24")
-        self.tvmaze_delay = float(g("refresh", "tvmaze_delay_seconds", "0.5") or "0.5")
+        self.tvmaze_ttl_hours = _num(g, "refresh", "tvmaze_ttl_hours", 24.0, float, lo=0.0)
+        self.tvmaze_delay = _num(g, "refresh", "tvmaze_delay_seconds", 0.5, float, lo=0.0)
         self.use_tvmaze_images = g("refresh", "use_tvmaze_images", "false").lower() in ("1", "true", "yes", "on")
         self.schedule_country = g("refresh", "schedule_country", "US") or "US"
         self.schedule_images = g("refresh", "schedule_images", "true").lower() in ("1", "true", "yes", "on")
@@ -220,10 +260,11 @@ class Config:
     def reload_live(self) -> None:
         """Re-read config.ini and apply everything that doesn't need a restart."""
         fresh = Config(self.path)
-        for name in self.LIVE:
-            setattr(self, name, getattr(fresh, name))
-        if self.cli_overrides.get("no_qbit"):
-            self.qbit_enabled = False
+        with LIVE_LOCK:
+            for name in self.LIVE:
+                setattr(self, name, getattr(fresh, name))
+            if self.cli_overrides.get("no_qbit"):
+                self.qbit_enabled = False
 
     def file_values(self) -> "Config":
         return Config(self.path)

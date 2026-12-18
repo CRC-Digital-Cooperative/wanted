@@ -7,7 +7,7 @@ from typing import Optional
 
 from . import refresh as R
 from .auth import hash_pin, valid_pin, verify_pin
-from .db import POSTER_DIR, db, household_uid
+from .db import POSTER_DIR, db, household_uid, meta_get, meta_set
 from .util import now_local_str
 
 VISIBLE_ROLES = ("admin", "member")
@@ -71,6 +71,8 @@ def create_admin(name: str, pin: str) -> dict:
     if not valid_pin(pin, required=True):
         raise ValueError("Choose a PIN of 4 to 6 digits.")
     with db() as conn:
+        # Take the write lock before checking, so two setups at once can't both make an admin.
+        conn.execute("BEGIN IMMEDIATE")
         if not needs_setup(True, conn):
             raise ValueError("An admin account already exists.")
         existing = conn.execute(
@@ -84,11 +86,11 @@ def create_admin(name: str, pin: str) -> dict:
             )
             uid = existing["id"]
         else:
-            cur = conn.execute(
-                "INSERT INTO users (name, pin_hash, created_at, role) VALUES (?, ?, ?, 'admin')",
-                (name, hashed, utc_now()),
+            uid = next_user_id(conn)
+            conn.execute(
+                "INSERT INTO users (id, name, pin_hash, created_at, role) VALUES (?, ?, ?, ?, 'admin')",
+                (uid, name, hashed, utc_now()),
             )
-            uid = cur.lastrowid
         row = user_row(conn, uid)
     return public_user(row)
 
@@ -120,21 +122,24 @@ def add_person(name: str, pin: str = "", role: str = "member") -> dict:
     if pin and not valid_pin(pin, required=False):
         raise ValueError("PIN must be 4 to 6 digits, or left blank.")
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the name check and the new ID are decided together
         exists = conn.execute(
             "SELECT id FROM users WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone()
         if exists:
             raise ValueError("That name is already in use.")
-        cur = conn.execute(
-            "INSERT INTO users (name, pin_hash, created_at, role) VALUES (?, ?, ?, ?)",
-            (name, hash_pin(pin) if pin else None, utc_now(), role),
+        uid = next_user_id(conn)
+        conn.execute(
+            "INSERT INTO users (id, name, pin_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+            (uid, name, hash_pin(pin) if pin else None, utc_now(), role),
         )
-        row = user_row(conn, cur.lastrowid)
+        row = user_row(conn, uid)
     return public_user(row)
 
 
 def update_person(person_id: int, name: Optional[str] = None, pin=None, role: Optional[str] = None) -> dict:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the last-admin check and the write happen together
         row = user_row(conn, person_id)
         if not row or (row["role"] not in VISIBLE_ROLES):
             raise ValueError("That person was not found.")
@@ -178,6 +183,7 @@ def update_person(person_id: int, name: Optional[str] = None, pin=None, role: Op
 
 def remove_person(person_id: int, actor_id: int) -> None:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the last-admin check and the delete happen together
         row = user_row(conn, person_id)
         if not row or (row["role"] not in VISIBLE_ROLES):
             raise ValueError("That person was not found.")
@@ -190,6 +196,28 @@ def remove_person(person_id: int, actor_id: int) -> None:
             if admins <= 1:
                 raise ValueError("You need at least one admin.")
         conn.execute("DELETE FROM users WHERE id = ?", (person_id,))
+        # Their private calendar link stops working, and their ID is never handed out again.
+        conn.execute("DELETE FROM meta WHERE key = ?", (f"cal_token:{int(person_id)}",))
+        _remember_user_id(conn, int(person_id))
+
+
+_USER_ID_HIGH = "user_id_high"
+
+
+def _remember_user_id(conn, uid: int) -> None:
+    high = int(meta_get(conn, _USER_ID_HIGH, 0) or 0)
+    if uid > high:
+        meta_set(conn, _USER_ID_HIGH, str(uid))
+
+
+def next_user_id(conn) -> int:
+    """A person ID that has never been used, so a removed person's sign-in or ratings
+    can never pass to someone added later."""
+    top = conn.execute("SELECT COALESCE(MAX(id), 0) m FROM users").fetchone()["m"] or 0
+    high = int(meta_get(conn, _USER_ID_HIGH, 0) or 0)
+    uid = max(int(top), high) + 1
+    _remember_user_id(conn, uid)
+    return uid
 
 
 def _show_meta_from_tvmaze(tv, tvmaze_id: int) -> dict:
@@ -602,9 +630,23 @@ def approve_request(req_id: int, admin_id: int, cfg, tv) -> dict:
             raise ValueError("That request has no TVmaze show attached.")
         tid = int(row["tvmaze_id"])
         prev = _household_track(conn, tid)
+        # Tracking clears "Don't care" marks (by TVmaze ID or by the local show it matches);
+        # compare before and after so Undo can put back exactly what was cleared.
+        before = {r["key"]: dict(r) for r in conn.execute("SELECT * FROM dontcare")}
     show_id = R.add_tvmaze_show(cfg, tv, tid, household_uid(), track=True)
     now = now_local_str()
     with db() as conn:
+        after = {r["key"] for r in conn.execute("SELECT key FROM dontcare")}
+        # Only this show's marks (by its TVmaze ID or its local show): another admin may have
+        # cleared an unrelated mark meanwhile, and Undo must not bring that one back.
+        mine_ids = {int(r["id"]) for r in conn.execute("SELECT id FROM shows WHERE tvmaze_id = ?", (tid,))}
+        if show_id:
+            mine_ids.add(int(show_id))
+        dc = [v for k, v in before.items() if k not in after
+              and ((v.get("tvmaze_id") is not None and int(v["tvmaze_id"]) == tid)
+                   or (v.get("show_id") is not None and int(v["show_id"]) in mine_ids))]
+        if dc and not prev:
+            meta_set(conn, f"req_dontcare:{tid}:{now}", json.dumps(dc))
         conn.execute(
             """UPDATE requests SET status = 'approved', decided_by = ?, decided_at = ?, show_id = ?,
                prev_track = ? WHERE tvmaze_id = ? AND (status = 'pending' OR id = ?)""",
@@ -638,31 +680,55 @@ def undo_request(req_id: int, cfg=None, tv=None) -> dict:
     """Put a decided request (and its siblings decided at the same time) back to pending.
 
     Undoing an approval untracks the show again only if it was not tracked
-    before the approval.
+    before the approval (and puts back a "Don't care" mark it cleared). The
+    untrack happens first, so if it fails the request is unchanged and Undo
+    can simply be tried again.
     """
     with db() as conn:
         row = _get_request(conn, req_id)
         was_approved = row["status"] == "approved"
         prev = row["prev_track"] if "prev_track" in row.keys() else None
         tid = row["tvmaze_id"]
+        show_id = row["show_id"]
+        still_approved = 0
+        if tid:
+            # Approved requests for this show that this undo leaves approved.
+            still_approved = conn.execute(
+                """SELECT COUNT(*) c FROM requests WHERE tvmaze_id = ? AND status = 'approved' AND id != ?
+                   AND NOT (decided_at IS ? AND ? IS NOT NULL)""",
+                (int(tid), req_id, row["decided_at"], row["decided_at"]),
+            ).fetchone()["c"]
+        dc_key = f"req_dontcare:{int(tid)}:{row['decided_at']}" if tid and row["decided_at"] else ""
+        dc_rows = json.loads(meta_get(conn, dc_key, "") or "[]") if dc_key else []
+    if was_approved and not prev and show_id and not still_approved and cfg is not None:
+        R.set_track(cfg, tv, int(show_id), False, household_uid())
+        if dc_rows:
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                pick = conn.execute("SELECT track FROM picks WHERE user_id = ? AND show_id = ?",
+                                    (household_uid(conn), int(show_id))).fetchone()
+                if pick and pick["track"]:
+                    dc_rows = []   # someone tracked it again in the meantime: their choice wins
+                for d in dc_rows:
+                    cols = [c for c in ("key", "tvmaze_id", "show_id", "title", "network", "is_streaming", "created_at") if c in d]
+                    conn.execute(f"INSERT OR REPLACE INTO dontcare ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                 [d[c] for c in cols])
+    with db() as conn:
         if tid and row["decided_at"]:
             conn.execute(
                 """UPDATE requests SET status = 'pending', decided_by = NULL, decided_at = NULL, prev_track = NULL
                    WHERE tvmaze_id = ? AND status = ? AND decided_at = ?""",
                 (int(tid), row["status"], row["decided_at"]),
             )
+        # Only if it still holds the decision being undone: a newer decision made while the
+        # library was being changed (say, a Decline) stays.
         conn.execute(
-            "UPDATE requests SET status = 'pending', decided_by = NULL, decided_at = NULL, prev_track = NULL WHERE id = ?",
-            (req_id,),
+            """UPDATE requests SET status = 'pending', decided_by = NULL, decided_at = NULL, prev_track = NULL
+               WHERE id = ? AND status = ? AND decided_at IS ?""",
+            (req_id, row["status"], row["decided_at"]),
         )
-        show_id = row["show_id"]
-        still_approved = 0
-        if tid:
-            still_approved = conn.execute(
-                "SELECT COUNT(*) c FROM requests WHERE tvmaze_id = ? AND status = 'approved'", (int(tid),)
-            ).fetchone()["c"]
+        if dc_key:
+            conn.execute("DELETE FROM meta WHERE key = ?", (dc_key,))
         row = conn.execute("SELECT * FROM requests WHERE id = ?", (req_id,)).fetchone()
         out = request_public(conn, row)
-    if was_approved and not prev and show_id and not still_approved and cfg is not None:
-        R.set_track(cfg, tv, int(show_id), False, household_uid())
     return out
