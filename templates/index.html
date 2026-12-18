@@ -693,6 +693,9 @@
       /* keep each tab on one line ("What to watch", not 3 stacked words); tabs wrap as whole tabs */
       .tabs { flex-wrap: wrap; gap: 2px 16px; margin: 0 0 14px; }
       .tab { white-space: nowrap; flex-shrink: 0; }
+      /* 4 show cards across at ~830px instead of 3 tall ones */
+      .grid { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px; }
+      .card-body { padding: 10px 10px 12px; gap: 6px; }
     }
     @media (min-width: 641px) and (max-width: 860px) { .brand .tag { display: none; } }
     /* ---------- phones ---------- */
