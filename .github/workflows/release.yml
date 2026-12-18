@@ -6,6 +6,8 @@ name: Release
 #                                 releases/latest/download/Wanted-Linux.zip links
 #   Wanted-Windows.zip            the Windows app (Wanted.exe, no Python needed)
 # and publishes the Docker image ghcr.io/crc-digital-cooperative/wanted:<version> and :latest.
+# auto-release.yml also calls this after every merge to main, with draft: true,
+# so the release stays hidden until every download is attached.
 on:
   push:
     tags: ["v*", "V*"]
@@ -18,12 +20,27 @@ on:
         description: "Code to build (branch, tag or commit). Leave empty to build the tag itself; use main to rebuild a release that was tagged too early."
         required: false
         default: ""
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag for the new release, e.g. V2026.12.17"
+        type: string
+        required: true
+      ref:
+        description: "Commit to build and tag"
+        type: string
+        required: true
+      draft:
+        description: "Create the release as a draft and publish it only after every build is attached"
+        type: boolean
+        default: false
 permissions:
   contents: write
   packages: write
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
-  SRC: ${{ github.event.inputs.ref || github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag || github.ref_name }}
+  SRC: ${{ inputs.ref || inputs.tag || github.ref_name }}
+  DRAFT: ${{ inputs.draft == true }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -48,7 +65,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            # No tag yet: publishing the draft (last job) creates it at this commit.
+            gh release create "$TAG" --title "Wanted $TAG" --generate-notes --draft --target "$(git rev-parse HEAD)"
+          else
             gh release create "$TAG" --title "Wanted $TAG" --generate-notes --verify-tag
           fi
 
@@ -137,3 +160,16 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  publish:
+    # Only for drafts: show the release (and create its tag) once every download
+    # is attached, so releases/latest never points at a release without them.
+    needs: [source-zip, windows, docker]
+    if: ${{ inputs.draft == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$TAG" --draft=false --latest
