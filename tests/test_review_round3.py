@@ -114,5 +114,21 @@ class ApprovalUndoRowsTest(DbCase):
         self.assertEqual([[d["key"] for d in rows] for rows in saved], [["tvmaze:10"]])
 
 
+    def test_undo_keeps_a_decline_made_meanwhile(self):
+        from wanted import family
+        with D.db() as conn:
+            sid = conn.execute("INSERT INTO shows (title, tvmaze_id, in_plex) VALUES ('A', 10, 0)").lastrowid
+            req = conn.execute("INSERT INTO requests (tvmaze_id, show_id, title, requested_by, status, created_at,"
+                               " decided_by, decided_at, prev_track) VALUES (10, ?, 'A', 2, 'approved', 'x', 1, 't1', 0)",
+                               (sid,)).lastrowid
+
+        def untrack(cfg, tv, show_id, track, uid):
+            with D.db() as conn:   # another admin declines while the library is being changed
+                conn.execute("UPDATE requests SET status = 'declined', decided_at = 't2' WHERE id = ?", (req,))
+        with mock.patch.object(R, "set_track", side_effect=untrack):
+            out = family.undo_request(req, SimpleNamespace(), None)
+        self.assertEqual(out["status"], "declined")
+
+
 if __name__ == "__main__":
     unittest.main()

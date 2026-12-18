@@ -720,9 +720,12 @@ def undo_request(req_id: int, cfg=None, tv=None) -> dict:
                    WHERE tvmaze_id = ? AND status = ? AND decided_at = ?""",
                 (int(tid), row["status"], row["decided_at"]),
             )
+        # Only if it still holds the decision being undone: a newer decision made while the
+        # library was being changed (say, a Decline) stays.
         conn.execute(
-            "UPDATE requests SET status = 'pending', decided_by = NULL, decided_at = NULL, prev_track = NULL WHERE id = ?",
-            (req_id,),
+            """UPDATE requests SET status = 'pending', decided_by = NULL, decided_at = NULL, prev_track = NULL
+               WHERE id = ? AND status = ? AND decided_at IS ?""",
+            (req_id, row["status"], row["decided_at"]),
         )
         if dc_key:
             conn.execute("DELETE FROM meta WHERE key = ?", (dc_key,))
