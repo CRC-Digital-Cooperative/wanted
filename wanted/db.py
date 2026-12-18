@@ -88,17 +88,15 @@ def load_secret() -> bytes:
             lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             try:
-                stale = _time.time() - lock.stat().st_mtime > 60
-            except OSError:
-                stale = False
-            if not stale:
                 return _wait_for_secret()
-            # Left behind by a copy that crashed mid-way: take it over.
-            try:
-                os.unlink(str(lock))
-                lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except OSError:
-                return _wait_for_secret()
+            except SecretKeyError:
+                if SECRET_PATH.exists():
+                    raise
+                # Never take over someone else's lock (two copies doing that at once could each
+                # publish a different key). Ask for the leftover lock to be removed instead.
+                raise SecretKeyError(
+                    f"{lock} was left behind by a copy of Wanted that stopped while creating its key. "
+                    "Make sure Wanted isn't running, delete that file, and start Wanted again.") from None
         try:
             if SECRET_PATH.exists():
                 return _wait_for_secret()

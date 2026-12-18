@@ -8,6 +8,8 @@ from unittest import mock
 
 from wanted import db as D
 
+real_wait = D._wait_for_secret
+
 
 class SecretKeyTest(unittest.TestCase):
     def setUp(self):
@@ -63,15 +65,31 @@ class SecretKeyTest(unittest.TestCase):
         self.assertEqual(k, winner)
         self.assertEqual(D.SECRET_PATH.read_bytes(), winner)
 
-    def test_stale_lock_is_taken_over(self):
+    def test_leftover_lock_fails_closed_and_is_never_taken_over(self):
+        """Two copies finding the same leftover lock must not both publish a key."""
         lock = D.SECRET_PATH.with_name("secret.key.lock")
         lock.write_bytes(b"")
         old = time.time() - 600
         os.utime(lock, (old, old))
-        with mock.patch.object(D.os, "link", side_effect=OSError("not supported")):
-            k = D.load_secret()
-        self.assertEqual(D.SECRET_PATH.read_bytes(), k)
-        self.assertFalse(lock.exists())
+        errors = []
+
+        def start():
+            try:
+                D.load_secret()
+            except D.SecretKeyError as e:
+                errors.append(str(e))
+        with mock.patch.object(D.os, "link", side_effect=OSError("not supported")), \
+                mock.patch.object(D, "_wait_for_secret", side_effect=lambda seconds=10.0: real_wait(0.2)):
+            ts = [threading.Thread(target=start) for _ in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(len(errors), 2)
+        self.assertIn("delete that file", errors[0])
+        self.assertTrue(lock.exists())
+        self.assertFalse(D.SECRET_PATH.exists())
+        self.assertEqual(self.leftovers(), ["secret.key.lock"])
 
     def test_link_race_returns_the_winners_key(self):
         winner = os.urandom(32)
