@@ -1,0 +1,53 @@
+name: Auto release
+# After every merge to main, make a new release so nobody has to tag one by hand.
+# The tag is today's date in Central time (V2026.12.17); if that tag is taken,
+# it gets a letter: V2026.12.17b, V2026.12.17c, ...
+# A release made with the workflow token can't start release.yml on its own, so
+# this calls release.yml directly. Publishing a release by hand still works too.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+concurrency:
+  # One release at a time; a merge that lands while one runs waits its turn.
+  group: auto-release
+  cancel-in-progress: false
+permissions:
+  contents: write
+  packages: write
+jobs:
+  pick-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="V$(TZ=America/Chicago date +%Y.%m.%d)"
+          # Drafts count too, so a failed run never has its name reused.
+          taken=$( {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags" --jq '.[].ref | sub("^refs/tags/"; "")'
+          } | tr '[:upper:]' '[:lower:]')
+          tag="$base"
+          for s in b c d e f g h i j k l m n o p q r s t u v w x y z; do
+            grep -qxF "${tag,,}" <<<"$taken" || break
+            tag="$base$s"
+          done
+          if grep -qxF "${tag,,}" <<<"$taken"; then
+            echo "Every tag for today is taken" >&2
+            exit 1
+          fi
+          echo "Releasing $tag from $GITHUB_SHA"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: pick-tag
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.pick-tag.outputs.tag }}
+      ref: ${{ github.sha }}
+      draft: true
