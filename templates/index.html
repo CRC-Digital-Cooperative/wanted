@@ -988,6 +988,7 @@
           <button class="chip on" data-exclude="news">Hide news</button>
           <button class="chip on" data-exclude="sports">Hide sports</button>
           <button class="chip on" data-exclude="talk">Hide daily talk</button>
+          <button class="chip" data-exclude="tracked" id="hide-tracked" title="Hide shows you already Track, so only the ones you haven’t decided on are left">Hide tracked</button>
         </div>
         <div id="schedule-status" class="schedule-status hidden"></div>
         <div id="shows-body" class="grid"></div>
@@ -1120,7 +1121,8 @@
     const whatsnew = { shows: [], loaded: false, loading: false, building: false, done: 0, total: 0, error: "", since: "",
                        services: false, kind: "all", mine: false, timer: null,
                        facets: { networks: [], genres: [], languages: [] }, hidden: { networks: [], genres: [], languages: [] }, panel: false };
-    let woExclude = { news: true, sports: true, talk: true };
+    let woExclude = { news: true, sports: true, talk: true, tracked: false };
+    try { woExclude.tracked = localStorage.getItem("hideTracked") === "1"; } catch (e) {}
     let hiddenKeys = new Set();
     let cardIndex = [];
     let searchRows = [];
@@ -2121,6 +2123,7 @@
         const k = c.dataset.exclude;
         woExclude[k] = !woExclude[k];
         c.classList.toggle("on", !!woExclude[k]);
+        if (k === "tracked") { try { localStorage.setItem("hideTracked", woExclude.tracked ? "1" : "0"); } catch (e) {} }
         renderShows();
       }));
       $$("#req-chips .chip").forEach(c => c.addEventListener("click", () => {
@@ -3058,6 +3061,9 @@
       $("#hide-complete").classList.toggle("on", hideComplete);
       if (hideComplete) rows = rows.filter(s => !s.complete);
       if ((sched || typ) && showFilter !== "undecided") rows = excludeTypes(rows);
+      $("#hide-tracked").classList.toggle("on", !!woExclude.tracked);
+      $("#hide-tracked").classList.toggle("hidden", showFilter === "tracked" || showFilter === "skipped");
+      if (woExclude.tracked && showFilter !== "tracked" && showFilter !== "skipped") rows = rows.filter(s => !s.tracked);
       if (net) rows = rows.filter(s => s.network === net);
       if (typ) rows = rows.filter(s => s.type === typ);
       if (q) rows = rows.filter(s => (s.title || "").toLowerCase().includes(q) || (s.network || "").toLowerCase().includes(q) || (s.genres || []).join(" ").toLowerCase().includes(q));
