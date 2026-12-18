@@ -637,7 +637,14 @@ def approve_request(req_id: int, admin_id: int, cfg, tv) -> dict:
     now = now_local_str()
     with db() as conn:
         after = {r["key"] for r in conn.execute("SELECT key FROM dontcare")}
-        dc = [v for k, v in before.items() if k not in after]
+        # Only this show's marks (by its TVmaze ID or its local show): another admin may have
+        # cleared an unrelated mark meanwhile, and Undo must not bring that one back.
+        mine_ids = {int(r["id"]) for r in conn.execute("SELECT id FROM shows WHERE tvmaze_id = ?", (tid,))}
+        if show_id:
+            mine_ids.add(int(show_id))
+        dc = [v for k, v in before.items() if k not in after
+              and ((v.get("tvmaze_id") is not None and int(v["tvmaze_id"]) == tid)
+                   or (v.get("show_id") is not None and int(v["show_id"]) in mine_ids))]
         if dc and not prev:
             meta_set(conn, f"req_dontcare:{tid}:{now}", json.dumps(dc))
         conn.execute(

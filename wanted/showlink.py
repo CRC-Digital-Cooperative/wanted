@@ -154,12 +154,18 @@ def owned_rows_for(conn, s) -> list:
     rows = conn.execute(f"SELECT * FROM owned WHERE show_id IN ({q})", ids).fetchall()
     # The same episode in two libraries is one episode: keep one copy, so the spare can't be
     # matched by date to a different episode that neither library has.
-    out, seen = [], set()
+    # A copy missing its title or airdate borrows them from another copy of the same episode.
+    out, seen = [], {}
     for r in rows:
+        r = dict(r)
         k = (r["season"], r["episode"])
         if r["season"] not in (None, 0) and r["episode"] is not None:
             if k in seen:
+                kept = seen[k]
+                for col in ("title", "airdate"):
+                    if not kept.get(col) and r.get(col):
+                        kept[col] = r[col]
                 continue
-            seen.add(k)
+            seen[k] = r
         out.append(r)
     return out

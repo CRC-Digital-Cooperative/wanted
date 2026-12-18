@@ -318,7 +318,16 @@ def add_title(cfg, tv, api, kind: str, user_id: int, tmdb_id=None, tvmaze_id=Non
         if row:
             # Added before while TVmaze was down: try loading its episodes again now, and keep the
             # TVmaze ID found this time so later refreshes include the title.
-            conn.execute("UPDATE my_titles SET tvmaze_id = ? WHERE id = ? AND tvmaze_id IS NULL", (tvmaze_id, mid))
+            other = conn.execute("SELECT id FROM my_titles WHERE kind = ? AND tvmaze_id = ? AND id != ?",
+                                 (kind, tvmaze_id, mid)).fetchone()
+            if other:
+                # The same show is already listed under its TVmaze ID (added another way): use that
+                # entry rather than giving two entries the same ID.
+                mid = other["id"]
+                if conn.execute("SELECT 1 FROM my_episodes WHERE my_id = ? LIMIT 1", (mid,)).fetchone():
+                    return mid
+            else:
+                conn.execute("UPDATE my_titles SET tvmaze_id = ? WHERE id = ? AND tvmaze_id IS NULL", (tvmaze_id, mid))
             conn.commit()
             store_episodes(tv, mid, tvmaze_id)
             return mid

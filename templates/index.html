@@ -1676,6 +1676,8 @@
     }
     // Local reminders: a service worker shows the notification (needed on Android); timers run while the app is open.
     let reminderTimers = [];
+    let reminderGen = 0;                                   // bumps when plans change: older scheduling work stops
+    const droppedPlans = { ids: new Set(), series: new Set() };   // deleted plans never remind
     async function enableReminders() {
       try {
         const p = await Notification.requestPermission();
@@ -1688,17 +1690,22 @@
     // Reminders always cover the signed-in person's own plans, whatever the Planner view is filtered to.
     async function scheduleReminders() {
       if (!("Notification" in window) || !window.isSecureContext || Notification.permission !== "granted" || !state.user) return;
+      const gen = ++reminderGen;
       let sessions;
       try { const d = await api(`/api/planner?members=${encodeURIComponent(String(state.user.id))}`); sessions = d.sessions || []; } catch (e) { return; }
-      reminderTimers.forEach(r => clearTimeout(r.t)); reminderTimers = [];
       let reg = null;
       try { reg = ("serviceWorker" in navigator) ? (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register("/sw.js")) : null; } catch (e) {}
+      if (gen !== reminderGen) return;                       // a newer call (or a delete) took over
+      reminderTimers.forEach(r => clearTimeout(r.t)); reminderTimers = [];
+      const gone = s => droppedPlans.ids.has(s.id) || (s.series_id != null && droppedPlans.series.has(s.series_id));
       const now = Date.now();
       for (const s of sessions) {
         const at = s.start_ts * 1000 - 15 * 60000, delay = at - now;
         if (delay < -10 * 60000 || delay > 24 * 3600000) continue;
+        if (gone(s)) continue;
         const key = "rem:" + s.id + ":" + s.start_ts;
         const fire = async (tries) => {
+          if (gone(s)) return;
           try { if (localStorage.getItem(key)) return; } catch (e) {}
           const title = `${s.title} in 15 minutes`, body = `${s.when} · ${s.length}${s.detail ? " · " + s.detail : ""}`;
           try {
@@ -1706,7 +1713,7 @@
             else new Notification(title, { body, tag: key });
             try { localStorage.setItem(key, "1"); } catch (e) {}   // only once it really showed
           } catch (e) {
-            if (tries < 3) reminderTimers.push({ t: setTimeout(() => fire(tries + 1), 30000), id: s.id, series: s.series_id });
+            if (tries < 3 && !gone(s)) reminderTimers.push({ t: setTimeout(() => fire(tries + 1), 30000), id: s.id, series: s.series_id });
           }
         };
         reminderTimers.push({ t: setTimeout(() => fire(0), Math.max(0, delay)), id: s.id, series: s.series_id });
@@ -1714,6 +1721,9 @@
     }
     // A removed plan's reminder goes at once, even if refetching the plan list fails.
     function dropReminders(match) {
+      if (match.id != null) droppedPlans.ids.add(match.id);
+      if (match.series != null) droppedPlans.series.add(match.series);
+      reminderGen++;                                         // scheduling that started before the delete is dropped
       reminderTimers = reminderTimers.filter(r => {
         const hit = (match.id != null && r.id === match.id) || (match.series != null && r.series === match.series);
         if (hit) clearTimeout(r.t);

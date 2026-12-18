@@ -289,13 +289,12 @@ def compute_wanted(conn, cfg, tv, qbit_hits, progress):
             # TVmaze couldn't be read: keep this show's list as it was rather than emptying it,
             # minus anything the library read just now says is owned.
             mine = [(k, row) for k, row in prev.items() if k[0] == s["id"] and not ignored(ignores, s, k[1], k[2])]
-            owned = [{"parentIndex": r["season"], "index": r["episode"], "title": r["title"],
-                      "originallyAvailableAt": r["airdate"]} for r in showlink.owned_rows_for(conn, s)]
-            still = {(int(e["season"]), int(e["number"])) for e in find_missing(
-                [{"season": k[1], "number": k[2], "name": row.get("name"), "airdate": row.get("airdate") or ""}
-                 for k, row in mine], owned)}
+            # Without the full episode list, only an exact season/episode match counts as owned
+            # (matching by title or airdate could pin one episode's file on another).
+            owned_nums = {(int(r["season"]), int(r["episode"])) for r in showlink.owned_rows_for(conn, s)
+                          if r["season"] is not None and r["episode"] is not None}
             for k, row in mine:
-                if (int(k[1]), int(k[2])) in still:
+                if (int(k[1]), int(k[2])) not in owned_nums:
                     cols = list(row)
                     conn.execute(f"INSERT OR REPLACE INTO wanted ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                                  [row[c] for c in cols])
@@ -1273,21 +1272,13 @@ def undo_ignores_batch(cfg, token: str) -> dict:
                     continue   # no longer tracked, or another ignore still covers it
                 by_show.setdefault(show["id"], (show, []))[1].append(r)
             for sid, (show, rows) in by_show.items():
-                owned = [{"parentIndex": o["season"], "index": o["episode"], "title": o["title"],
-                          "originallyAvailableAt": o["airdate"]} for o in showlink.owned_rows_for(conn, show)]
-                # Match all of this show's candidates against the library together (plus the episodes
-                # already in Need to find), so one file can't count for two episodes that share a date.
-                eps, seen = [], set()
-                cur = [dict(w) for w in conn.execute("SELECT season, episode, name, airdate FROM wanted WHERE show_id=?", (sid,))]
-                for r in list(rows) + cur:
-                    k = (int(r["season"]), int(r["episode"]))
-                    if k in seen:
-                        continue
-                    seen.add(k)
-                    eps.append({"season": k[0], "number": k[1], "name": r.get("name"), "airdate": r.get("airdate") or ""})
-                still = {(int(e["season"]), int(e["number"])) for e in find_missing(eps, owned)}
+                # These episodes were missing at the last refresh. Without the show's full episode
+                # list here, only an exact season/episode match in the library counts as owned
+                # (a title or airdate match could pin another episode's file on this one).
+                owned_nums = {(int(o["season"]), int(o["episode"])) for o in showlink.owned_rows_for(conn, show)
+                              if o["season"] is not None and o["episode"] is not None}
                 for r in rows:
-                    if (int(r["season"]), int(r["episode"])) not in still:
+                    if (int(r["season"]), int(r["episode"])) in owned_nums:
                         continue   # it's in the library now
                     conn.execute(
                         """INSERT OR REPLACE INTO wanted (show_id, season, episode, name, airdate, downloaded, torrent_name,

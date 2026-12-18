@@ -412,7 +412,7 @@ def fetch_file_lists(cfg, items: list, opener=None, cache_path=None) -> dict:
         try:
             with opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode())
-        except (urllib.error.URLError, OSError, ValueError):
+        except (BlockedHost, urllib.error.URLError, OSError, ValueError):
             if stale is not None:
                 out[h] = stale   # keep the last known file list rather than treating the pack as complete
             continue

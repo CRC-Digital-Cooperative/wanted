@@ -41,6 +41,7 @@ def apply_updates(text: str, updates: dict) -> str:
     out = []
     cur = None
     skip_cont = False
+    skip_indent = 0
     sec_last_idx = {}  # section -> index in out of last non-blank line
 
     def flush_section(sec):
@@ -69,8 +70,9 @@ def apply_updates(text: str, updates: dict) -> str:
             sec_last_idx[cur] = len(out) - 1
             continue
         if skip_cont:
-            # continuation lines of a value we replaced
-            if line[:1] in (" ", "\t") and line.strip():
+            # continuation lines of a value we replaced: only lines deeper than that key
+            # (a sibling key at the same indent is kept)
+            if line.strip() and indent > skip_indent:
                 continue
             skip_cont = False
         km = KEY_RE.match(line.strip()) if not (key_indent is not None and indent > key_indent) else None
@@ -78,8 +80,9 @@ def apply_updates(text: str, updates: dict) -> str:
             key_indent = indent
         if cur in pending and km and km.group(1).lower() in pending[cur]:
             k, v = pending[cur].pop(km.group(1).lower())
-            out.append(_render(km.group(1), v))
+            out.append(line[:indent] + _render(km.group(1), v))   # keep the key's own indent
             skip_cont = True
+            skip_indent = indent
             sec_last_idx[cur] = len(out) - 1
             continue
         out.append(line)
