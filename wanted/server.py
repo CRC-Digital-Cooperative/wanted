@@ -26,7 +26,7 @@ from . import routes1203 as R1203
 from . import family as F
 from . import health
 from . import refresh as R
-from . import whatson
+from . import whatson, whatsnew
 from .paths import RESTART_HOW, runtime
 from .db import DATA_DIR, TEMPLATE, db, SecretKeyError, household_uid, load_secret, meta_get
 from .util import APP_VERSION, ISSUES_LABEL, ISSUES_URL, SUPPORT_LABEL, SUPPORT_URL
@@ -418,6 +418,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json(payload)
             return
 
+        if path == "/api/whats-new":
+            self.require_user()
+            force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+            self.send_json(whatsnew.get(cfg, tv, force=force))
+            return
+
         if path == "/api/tvmaze/search":
             self.require_user()
             q = (qs.get("q") or [""])[0].strip()[:100]
@@ -604,6 +610,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError("bad_request", 415)
         body = self.read_json()
         if R1203.handle_post(self, path, body):
+            return
+
+        if path == "/api/whats-new/hide":
+            self.require_admin()
+            self.send_json({"ok": True, "hidden": whatsnew.set_hidden(str(body.get("kind") or ""), str(body.get("value") or ""),
+                                                                      bool(body.get("hidden", True)))})
             return
 
         # ---- sign-in -----------------------------------------------------

@@ -1050,6 +1050,12 @@ def run_refresh(cfg, tv, full_status: bool = False) -> dict:
             from .logutil import log_warning
             log_warning("Could not refresh this week’s TVmaze schedule; library refresh still saved.")
         try:
+            from . import whatsnew
+            whatsnew.warm(cfg, tv, progress)
+        except Exception:
+            from .logutil import log_warning
+            log_warning("Could not refresh What’s new; library refresh still saved.")
+        try:
             from . import movies, tmdb
             if tmdb.configured(cfg):
                 progress("Checking movie collections…")

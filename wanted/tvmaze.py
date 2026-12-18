@@ -278,6 +278,18 @@ class TVmaze:
         return (rows or rows2 or []), (err or err2)
 
 
+    def schedule_web_all(self, day, country: str = "US", force: bool = False):
+        """Every streaming premiere for one day, worldwide. TVmaze lists Netflix and other
+        global services without a country, so a country-filtered request can miss them;
+        callers filter by country themselves. Request carries only the date."""
+        iso = day if isinstance(day, str) else day.isoformat()
+        name = f"schedule-web-any-{iso}"
+        data, fresh = self._read_cache(name, ttl_hours=6)
+        if not force and fresh and isinstance(data, list):
+            return data, None
+        return self._schedule_request(name, "https://api.tvmaze.com/schedule/web?date=" + urllib.parse.quote(iso), data)
+
+
 def _channel(s: dict) -> str:
     net = s.get("network") or {}
     web = s.get("webChannel") or {}
