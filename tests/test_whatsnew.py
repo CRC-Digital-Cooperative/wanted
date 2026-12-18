@@ -174,6 +174,12 @@ class Page(unittest.TestCase):
         self.assertIn('id="wn-panel"', page)
         self.assertIn("/api/whats-new/hide", page)
 
+    def test_hide_tracked_button(self):
+        page = (Path(__file__).resolve().parent.parent / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-exclude="tracked"', page)
+        self.assertIn("rows.filter(s => !s.tracked)", page)
+        self.assertIn('localStorage.setItem("hideTracked"', page)
+
 
 if __name__ == "__main__":
     unittest.main()
