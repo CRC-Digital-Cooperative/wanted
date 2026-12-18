@@ -101,6 +101,67 @@ class SecretKeyTest(unittest.TestCase):
             self.assertEqual(D.load_secret(), winner)
         self.assertEqual(self.leftovers(), [])
 
+    def test_mixed_link_and_no_link_copies_agree_on_one_key(self):
+        """Some copies can hard-link and some can't (a flaky share): all must end with one key."""
+        real_link = os.link
+        calls = []
+        guard = threading.Lock()
+
+        def flaky_link(src, dst):
+            with guard:
+                calls.append(1)
+                n = len(calls)
+            time.sleep(0.05)
+            if n % 2:
+                raise OSError("not supported")
+            return real_link(src, dst)
+        keys, errors = [], []
+
+        def start():
+            try:
+                keys.append(D.load_secret())
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+        with mock.patch.object(D.os, "link", side_effect=flaky_link):
+            ts = [threading.Thread(target=start) for _ in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(keys), 8)
+        self.assertEqual(len(set(keys)), 1)
+        self.assertEqual(D.SECRET_PATH.read_bytes(), keys[0])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_no_link_copy_never_overwrites_a_linking_copy(self):
+        """One copy can't hard-link and falls back; another starts right as it publishes.
+        Both must end up with the same key."""
+        real_link, real_replace = os.link, os.replace
+        other = {}
+        first = threading.Event()
+
+        def link(src, dst):
+            if not first.is_set():                  # the first copy's link fails
+                first.set()
+                raise OSError("not supported")
+            return real_link(src, dst)
+
+        def replace(src, dst):
+            def second():
+                other["key"] = D.load_secret()
+            t = threading.Thread(target=second)
+            t.start()
+            t.join(0.3)                             # give the second copy its chance to publish first
+            other["thread"] = t
+            return real_replace(src, dst)
+        with mock.patch.object(D.os, "link", side_effect=link), \
+                mock.patch.object(D.os, "replace", side_effect=replace):
+            mine = D.load_secret()
+            other["thread"].join()
+        self.assertEqual(other["key"], mine)
+        self.assertEqual(D.SECRET_PATH.read_bytes(), mine)
+
     def test_waiting_gives_up_on_a_damaged_key(self):
         D.SECRET_PATH.write_bytes(b"x")
         with self.assertRaises(D.SecretKeyError):

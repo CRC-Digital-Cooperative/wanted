@@ -66,24 +66,16 @@ def load_secret() -> bytes:
             print(f"Warning: couldn’t make {SECRET_PATH.name} private ({type(e).__name__}).")
         return _read_secret()
     val = secrets.token_bytes(SECRET_LEN)
-    # Write the whole key to a private temp file first, then link it into place in one step:
-    # no window where others could read it, no half-written key, and never overwriting a key
-    # another process already published.
+    # Write the whole key to a private temp file first, so no one ever sees a half-written key.
+    # Every copy that creates a key does it while holding one lock file, so two copies can't
+    # publish different keys; the others wait for the finished key.
     fd, tmp = tempfile.mkstemp(prefix=".secret-", dir=str(DATA_DIR))
+    lock = SECRET_PATH.with_name(SECRET_PATH.name + ".lock")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(val)
             f.flush()
             os.fsync(f.fileno())
-        try:
-            os.link(tmp, str(SECRET_PATH))          # fails if another process got there first
-            return val
-        except FileExistsError:
-            return _wait_for_secret()
-        except OSError:
-            pass                                     # this filesystem has no hard links
-        # Fallback: whoever creates the lock file first publishes the key; everyone else waits for it.
-        lock = SECRET_PATH.with_name(SECRET_PATH.name + ".lock")
         try:
             lfd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -98,9 +90,14 @@ def load_secret() -> bytes:
                     f"{lock} was left behind by a copy of Wanted that stopped while creating its key. "
                     "Make sure Wanted isn't running, delete that file, and start Wanted again.") from None
         try:
-            if SECRET_PATH.exists():
-                return _wait_for_secret()
-            os.replace(tmp, str(SECRET_PATH))        # only the lock holder ever gets here
+            if SECRET_PATH.exists():                 # another copy finished just before we got the lock
+                return _read_secret()
+            try:
+                os.link(tmp, str(SECRET_PATH))      # never overwrites
+            except FileExistsError:
+                return _read_secret()
+            except OSError:
+                os.replace(tmp, str(SECRET_PATH))    # no hard links here; safe, since we hold the lock
             return val
         finally:
             os.close(lfd)
